@@ -35,7 +35,8 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
   (restored), `warm` (reused a running runtime), `fallback_cold` (Drive trouble; installed from scratch or not saved, and
   `cache_note` gives a one-line reason).
 - Exit codes: `run` and `sweep` exit `0` on success, `1` on failure, `2` on wrong arguments. A failure to get an access token is
-  `error.code: "auth"` (the message says whether to sign in again or retry later); no GPU is requested in that case.
+  `error.code: "auth"` (the message says whether to sign in again or retry later). It can also happen during a run: `runtime_cleanup` tells whether
+  a GPU may still be running (`stop_unconfirmed`: run `sweep`).
 - Symlinks and files whose path looks like a secret (`*token*`, `*.key`, ...) are not uploaded. Screenshots can contain
   personal data; check what you capture.
 
