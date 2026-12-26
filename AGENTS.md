@@ -28,6 +28,6 @@ Diagrams, contracts, state tables and guards: [`docs/architecture.md`](docs/arch
   tokens to a cloud VM.
 - Anything that rents a GPU must record what it asked for before asking, and confirm deletion (HTTP 404).
 - Confirm with the user before a step that spends money or compute units.
-- Run `python3 -m unittest discover -s tests` after changes; it includes a lint for secrets and private identifiers.
+- Run `python3 -m unittest discover -s tests` after changes; it includes a lint for secrets.
 
 API names, models, prices and limits change. Check the current official documentation before relying on them.

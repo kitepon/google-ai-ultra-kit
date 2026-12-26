@@ -101,13 +101,21 @@ class Colab:
 
     def authenticate(self):
         try:
+            drive_cache.saved_token(self.token_path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise self.sign_in_again(e)
+        try:
             self.token, self.minted = drive_cache.access_token(self.token_path, self.send), time.monotonic()
-        except (OSError, ValueError, KeyError, TypeError) as e:  # HTTPError is an OSError
-            if hasattr(e, "close"):
-                e.close()
-            raise JobError("auth", "Colab OAuth token failed (%s); sign in again with: python3 "
-                           "modules/colab-visual-qa/consent.py --scope colab --client-secret <client.json> --out %s"
-                           % (drive_cache.why(e), self.token_path))
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:  # HTTPError is an OSError
+            if isinstance(e, urllib.error.HTTPError) and e.code in (400, 401):
+                raise self.sign_in_again(e)
+            raise JobError("auth", "no token could be obtained from Google's token endpoint (%s); retry later"
+                           % drive_cache.why(e))
+
+    def sign_in_again(self, error):
+        return JobError("auth", "Colab OAuth token failed (%s); sign in again with: python3 "
+                        "modules/colab-visual-qa/consent.py --scope colab --client-secret <client.json> --out %s"
+                        % (drive_cache.why(error), self.token_path))
 
     def call(self, method, path, params=None, body=None):
         if self.token is None or time.monotonic() - self.minted > 2400:
@@ -651,8 +659,8 @@ def cold_setup(session, intent, state):
     def serve():
         kernel.run(SERVE % {"cache": BASE + "-compile", "model": model_name(), "base": BASE}, 1800)
 
-    install(force=cache.pulled and cache.status != "hit")
     try:
+        install(force=cache.pulled and cache.status != "hit")
         serve()
     except JobError:
         if cache.status != "hit":

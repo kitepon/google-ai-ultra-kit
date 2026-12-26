@@ -28,11 +28,15 @@ def http(method, url, headers=None, data=None, timeout=60):
         raise
 
 
+def saved_token(token_path):
+    """The fields consent.py wrote; raises when the file is unreadable or incomplete."""
+    saved = json.loads(Path(token_path).read_text())
+    return {key: saved[key] for key in ("refresh_token", "client_id", "client_secret")}
+
+
 def access_token(token_path, send=None):
     """A short-lived access token from an authorized_user JSON file written by consent.py."""
-    saved = json.loads(Path(token_path).read_text())
-    form = {"grant_type": "refresh_token", "refresh_token": saved["refresh_token"], "client_id": saved["client_id"],
-            "client_secret": saved["client_secret"]}
+    form = {"grant_type": "refresh_token", **saved_token(token_path)}
     _, body = (send or http)("POST", TOKEN_URI, {"Content-Type": "application/x-www-form-urlencoded"},
                              urllib.parse.urlencode(form).encode())
     return json.loads(body)["access_token"]
@@ -292,6 +296,16 @@ def path_checker(prefixes):
     return check
 
 
+def prune(folder, checked, prefixes):
+    """Removes folders a deletion left empty (an empty dist-info reads as version None), never a prefix itself."""
+    while under(folder, [os.path.normpath(p) for p in prefixes]):
+        try:
+            os.rmdir(checked(folder))
+        except (OSError, ValueError):  # not empty, already gone or a link
+            return
+        folder = os.path.dirname(folder)
+
+
 def unpack(src, prefixes):
     """Regular files under prefixes only; anything else in the archive is an error."""
     checked = path_checker(prefixes)
@@ -301,6 +315,7 @@ def unpack(src, prefixes):
                 for path in json.loads(tar.extractfile(m).read()):
                     if os.path.lexists(checked(path)):
                         os.unlink(path)
+                    prune(os.path.dirname(path), checked, prefixes)
                 continue
             path = checked("/" + m.name)
             if not m.isreg():

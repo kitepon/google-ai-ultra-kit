@@ -31,11 +31,11 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
 - `LOCAL_VLM_BASE_URL` (any OpenAI-compatible vision server, `LOCAL_VLM_MODEL`) is used when no Colab GPU is available.
 - `report.json`: `status` (`complete`, `partial`, `failed`), `images`, `flagged`, `parity`, `contrast_check`,
   `rejected_inputs`, `runtime_cleanup` (`confirmed_404`, `handed_off`, `not_started`, `stop_unconfirmed`).
-- `cache`: `off` (no `DRIVE_TOKEN_PATH`), `miss` (nothing restored or saved), `stored` (saved on this run), `hit`
+- `cache`: `off` (no `DRIVE_TOKEN_PATH`), `stored` (saved on this run), `hit`
   (restored), `warm` (reused a running runtime), `fallback_cold` (Drive trouble; installed from scratch or not saved, and
   `cache_note` gives a one-line reason).
-- Exit codes: `run` and `sweep` exit `0` on success, `1` on failure, `2` on wrong arguments. An expired or missing sign-in is
-  `error.code: "auth"`; no GPU is requested in that case.
+- Exit codes: `run` and `sweep` exit `0` on success, `1` on failure, `2` on wrong arguments. A failure to get an access token is
+  `error.code: "auth"` (the message says whether to sign in again or retry later); no GPU is requested in that case.
 - Symlinks and files whose path looks like a secret (`*token*`, `*.key`, ...) are not uploaded. Screenshots can contain
   personal data; check what you capture.
 
