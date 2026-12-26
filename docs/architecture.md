@@ -1,0 +1,88 @@
+# Architecture
+
+## Modules
+
+```mermaid
+flowchart LR
+  A["AGENTS.md / README.md"] --> M1["colab-visual-qa"]
+  A --> M2["decision-router"]
+  A --> M3["mcp-role-gate"]
+  A --> M4["gcp-credit-guard"]
+  A --> S["skills/ guides/"]
+  T["tests/"] --> M1 & M2 & M3 & M4
+```
+
+| File (under `modules/`) | Owns | Does not own | External |
+|---|---|---|---|
+| `colab-visual-qa/colab_runner.py` | CLI, intake, queue, GPU race, watchdog, warm handoff, fallback, report, `STATE_DIR` | screenshot capture | Public Colab API, Jupyter proxy of the runtime |
+| `colab-visual-qa/remote_infer.py` | prompts, two-pass check, parity | credentials, runtimes | OpenAI-compatible `/v1/chat/completions` |
+| `colab-visual-qa/contrast.py` | text boxes and WCAG contrast on the local CPU | network | Pillow, numpy |
+| `colab-visual-qa/drive_cache.py` | package and compile cache, manifest, old-generation deletion | model weights, other Drive files | Drive API v3, Python `zstandard` on the VM (`zstd` binary only if it is missing) |
+| `colab-visual-qa/consent.py` | one-scope OAuth sign-in, `0600` token file | headless runs | Google OAuth |
+| `decision-router/decision_router.py` | typed judgments, stdio MCP | text generation | Gemini Decisions API |
+| `mcp-role-gate/mcp_role_gate.py` | tool allowlist proxy | service authentication | any stdio MCP server |
+| `gcp-credit-guard/check_credit_budget.py` | reading budget rules | changing billing, live spend | `gcloud` |
+
+## colab-visual-qa data flow
+
+| Step | From -> to | Payload | On failure |
+|---|---|---|---|
+| 1 | folder -> runner | PNG/JPEG/WebP; re-encoded to metadata-free `NNNN.png` | symlinks, secret-like names, unreadable files listed in `rejected_inputs` |
+| 2 | runner -> CPU | contrast measurement, in parallel | per-image error |
+| 3 | runner -> `STATE_DIR` | queue ticket, `runner.lock`, sweep of old intents | - |
+| 4 | runner -> Colab API | OAuth token first, then intent `fsync` and one `POST /v1beta/runtimes` per GPU type (`x-goog-user-project` to this host only) | no token: `auth` error or local fallback, no intent; refused: intent removed; unknown outcome: intent kept |
+| 5 | runner -> VM | shape and VRAM check, watchdog | runtime deleted, next candidate |
+| 6 | runner <-> Drive, VM | cache restore with a short-lived token in `auth/` (removed and verified before screenshots), or upload through a one-file session URI | cold install (`cache="fallback_cold"`, reason in `cache_note`) |
+| 7 | runner -> VM | one `job.tar`, `vllm serve` on localhost, `remote_infer.py` (pass 1, pass 2 with crop and siblings, parity); the proxy token is fetched again after long steps | runtime deleted |
+| 8 | runner -> caller | `report.json`, `SHA256SUMS` | exit 1 and an error object |
+
+No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host against that server.
+
+## Other flows
+
+- decision-router: validate locally -> `POST /v1beta/decisions` -> probability; `>= high` yes, `<= low` no, between unsettled. Errors stay errors.
+- mcp-role-gate: client -> gate -> upstream. `readonly`: `tools/list` filtered, other `tools/call` answered `-32601` (notifications dropped), batches judged per element, bad or too deeply nested JSON `-32700`.
+- gcp-credit-guard: `gcloud billing budgets list` -> pass only for an account-wide (no project, service, label, subaccount or folder/organization filter) monthly fixed cap on gross cost within the credit, or a near-zero cap on net cost, that notifies someone.
+- decision-router over MCP: batches accepted; bad shapes answered `-32600`/`-32602`, notifications stay silent.
+
+## Public interfaces
+
+| Command | Exit | Output | State |
+|---|---|---|---|
+| `colab_runner.py run <dir> --out <out>` | 0 / 1 / 2 (usage) | `<out>/report.json`, `SHA256SUMS` | `STATE_DIR` (`0700`): `runner.lock`, `queue/`, `intents/`, `warm_lease.json`, `drive-cache.json` |
+| `colab_runner.py sweep` | 0 / 1 / 2 (usage) | `runner_active`, `swept_intents`, `confirmed_404`, `still_in_flight`, `cleaned_tickets` | same |
+| `consent.py --scope colab\|drive --client-secret <json> --out <file>` | 0 / 1 / 2 (usage) / 130 (cancelled) | token file, `0600` | local file |
+| `decision_router.py yes-no\|route\|batch\|mcp` | 0 / 1 / 2 | JSON | none |
+| `mcp_role_gate.py [-h\|--help] -- <cmd>` | child's; 0 help; 2 bad setup; 127/126 cannot start | filtered JSON-RPC, or usage | pending `tools/list` ids |
+| `check_credit_budget.py --billing-account <id> --tier pro\|5x\|20x` | 0 / 1 / 2 (usage) | JSON with `create_command` | none |
+
+## Runner states
+
+| State | Event | Next |
+|---|---|---|
+| IDLE | no valid image | DONE (no lock, no cloud call) |
+| IDLE | images | QUEUED (ticket locked, waiting for `runner.lock`) |
+| QUEUED | lock acquired | SWEEPING (dead tickets, expired lease, old intents) |
+| SWEEPING | no Colab OAuth token | FALLBACK if configured, else FAILED with `auth`; lease kept, no intent |
+| SWEEPING | live warm lease and server answers | READY |
+| SWEEPING | no lease, or unusable (deleted) | RACING |
+| RACING | a runtime passes the check | SETUP; losers drained in the background until their operation is done, then deleted |
+| RACING | all refused or window over | FALLBACK if configured, else FAILED |
+| SETUP | cache broken | SETUP with a forced cold install; the cache entry is dropped |
+| SETUP, INFER | error, deadline, SIGINT, SIGTERM | RELEASING |
+| INFER | done, another ticket is waiting, runtime younger than 80 min | WARM (lease and VM deadline 180 s) |
+| INFER | done otherwise | RELEASING |
+| RELEASING | GET answers 404 | DONE |
+| RELEASING | not confirmed | ORPHAN: intent kept, `stop_unconfirmed`; the VM watchdog and the next `sweep`/`run` remove it |
+
+After a crash or restart everything needed is in `STATE_DIR`: the kernel releases the locks of a dead process, intents name
+every runtime that may exist, and the watchdog inside the VM stops it even if the host never returns.
+
+## Guards
+
+| Guard | Protects against | Way out |
+|---|---|---|
+| intake filter; no refresh token on the VM | secret exposure | blocked files are only listed; other images proceed |
+| intents, confirmed delete, VM watchdog, `sweep` skips an active runner | paid runtime left running; killing a live job | next run or sweep reaps; kernel frees dead locks |
+| `drive.file` only, one scope per token, checksum verification | exposing or overwriting the user's Drive files | any Drive problem degrades to a cold install |
+| MCP allowlist | agents writing to shared state | per-call error keeps the session; `MCP_ROLE=curator` for writes |

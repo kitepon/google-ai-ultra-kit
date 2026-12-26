@@ -1,0 +1,9 @@
+__pycache__/
+*.token.json
+*-token.json
+client_secret*.json
+out/
+.venv/
+venv/
+captures/
+report/
