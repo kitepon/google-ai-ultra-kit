@@ -27,7 +27,12 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
 - A cold start installs vLLM and downloads a large model (tens of GB from Hugging Face), which takes many minutes of billed
   time. Queued runs on the same machine take over the warm runtime.
 - With `DRIVE_TOKEN_PATH` the installed packages and compile cache are kept in your Drive (`drive.file` scope: the kit sees
-  only its own files; old generations are permanently deleted). It uses several GB of storage.
+  only its own files; old generations are permanently deleted). It uses several GB of storage. The cache is saved after the
+  results are back on your computer, inside what is left of `--timeout`; a slow or failed save only sets `cache_note`.
+- More than 200 images, or (without `LOCAL_VLM_BASE_URL`) a missing setting or unusable token file, returns at once with
+  no contrast results.
+- Ctrl-C, SIGTERM and `--timeout` end the run and still write `report.json`; once is enough. If the model's results are
+  already back, the run succeeds and only the unfinished cache save and contrast measurements are skipped.
 - `LOCAL_VLM_BASE_URL` (any OpenAI-compatible vision server, `LOCAL_VLM_MODEL`) is used when no Colab GPU is available.
 - `report.json`: `status` (`complete`, `partial`, `failed`), `images`, `flagged`, `parity`, `contrast_check`,
   `rejected_inputs`, `runtime_cleanup` (`confirmed_404`, `handed_off`, `not_started`, `stop_unconfirmed`).

@@ -169,8 +169,10 @@ class Cache:
         self.fall_back("restored cache did not work; entry removed")
 
     def push(self):
+        """Saves when due. -> False when base/auth may still be on the VM, which must then not be reused.
+        A cancel (BaseException) leaves at once: the kernel is busy, so nothing more is run on it."""
         if self.status not in ("miss", "fallback_cold"):
-            return
+            return True
         sent = False
         try:
             self.run("pack")
@@ -194,18 +196,18 @@ class Cache:
             manifest = self.manifest()
             manifest[self.slot] = {"id": file_id, "key": self.key, **packed}
             self.save(manifest)
-            for old in drive.older(prefix, file_id):
-                drive.delete(old)
             if self.status == "miss":
                 self.status = "stored"
+            for old in drive.older(prefix, file_id):
+                drive.delete(old)
         except Exception as e:
             self.fall_back("save: %s" % why(e))
-        finally:
-            if sent:
-                try:
-                    self.purge()
-                except Exception:
-                    pass  # an upload URI, not a token; the VM is deleted afterwards
+        if sent:
+            try:
+                self.purge()
+            except Exception:
+                return False
+        return True
 
 
 # ---- VM side ----

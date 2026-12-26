@@ -8,8 +8,9 @@ Env: COLAB_TOKEN_PATH, GOOGLE_CLOUD_QUOTA_PROJECT, DRIVE_TOKEN_PATH (optional ca
 LOCAL_VLM_MODEL (optional fallback), STATE_DIR (~/.cache/ultra-kit/colab-qa), VLM_MODEL, VLLM_PACKAGE,
 RACE_WINDOW_SECONDS (180), HANDOFF_GRACE_SECONDS (180).
 """
-import argparse, base64, contextlib, fcntl, fnmatch, hashlib, http.client, json, os, re, signal, sys, tarfile
+import argparse, base64, contextlib, errno, fcntl, fnmatch, hashlib, http.client, json, os, re, signal, sys, tarfile
 import tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +25,8 @@ MIN_VRAM_MIB = 75000
 POLL, DRAIN_WINDOW, ORPHAN_AGE = 3, 300, 600
 WARM_MAX_AGE, VM_LIFETIME, WATCHDOG_MARGIN = 4800, 7800, 600
 MAX_IMAGES, PART = 200, 8 << 20
+INTAKE_WORKERS = 8
+CANCELS = (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)
 BASE = "/content/ukit"
 EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 SECRET_NAMES = (".env*", "*.pem", "*.key", "*secret*", "*token*", "*credential*")
@@ -32,6 +35,21 @@ TICKET = re.compile(r"[0-9]{19}-[0-9]+")
 
 class Abort(BaseException):
     """SIGTERM or the job deadline. BaseException so that no "except Exception" swallows it."""
+
+
+class Cancel:
+    """Handler of SIGINT, SIGTERM and SIGALRM for one run. The first one is enough: later ones are ignored.
+    Once the inspection result is held it only stops optional work (the cache save and unmeasured contrast)."""
+
+    def __init__(self):
+        self.stop, self.held, self.saving = threading.Event(), False, False
+
+    def __call__(self, signum, frame):
+        for s in CANCELS:
+            signal.signal(s, signal.SIG_IGN)
+        self.stop.set()
+        if self.saving or not self.held:
+            raise KeyboardInterrupt() if signum == signal.SIGINT else Abort()
 
 
 class JobError(Exception):
@@ -99,11 +117,15 @@ class Colab:
         self.send = send or drive_cache.http
         self.token, self.minted = None, 0
 
-    def authenticate(self):
+    def check_token(self):
+        """The token file is readable and complete. No network."""
         try:
             drive_cache.saved_token(self.token_path)
         except (OSError, ValueError, KeyError, TypeError) as e:
             raise self.sign_in_again(e)
+
+    def authenticate(self):
+        self.check_token()
         try:
             self.token, self.minted = drive_cache.access_token(self.token_path, self.send), time.monotonic()
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:  # HTTPError is an OSError
@@ -498,11 +520,25 @@ def runner_lock(state, blocking=True):
 
 # ---- intake ----
 
-def intake(input_dir, work):
-    """Copies the screenshots as metadata-free work/img/NNNN.png. -> (relative names, rejected)."""
+@contextlib.contextmanager
+def open_image(path):
+    """An image opened without following a symlink, also one swapped in after selection."""
     from PIL import Image
-    root, names, rejected = Path(input_dir), [], []
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f, Image.open(f) as im:
+        yield im
+
+
+def refusal(error):
+    return "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else "unreadable image"
+
+
+def intake(input_dir, work):
+    """Copies the screenshots as metadata-free work/img/NNNN.png. -> (relative names, rejected).
+    The cheap checks (image count, settings) come before any pixel is decoded."""
+    from PIL import Image  # noqa: F401  a missing Pillow is reported, not taken for unreadable images
+    root, entries, readable = Path(input_dir), [], 0  # entries: (name, path to decode, why rejected), walk order
     (work / "img").mkdir(parents=True)
+    (work / "staging").mkdir(mode=0o700)
     for folder, dirs, files in os.walk(root):
         dirs.sort()
         links = [d for d in dirs if os.path.islink(os.path.join(folder, d))]
@@ -510,20 +546,47 @@ def intake(input_dir, work):
             path = Path(folder) / name
             rel = path.relative_to(root).as_posix()
             if path.is_symlink():
-                rejected.append({"file": rel, "reason": "symlink"})
+                entries.append((rel, None, "symlink"))
             elif any(fnmatch.fnmatch(part.lower(), pattern) for part in rel.split("/") for pattern in SECRET_NAMES):
-                rejected.append({"file": rel, "reason": "secret-like name"})
+                entries.append((rel, None, "secret-like name"))
             elif name.lower().endswith(EXTENSIONS):
-                if len(names) >= MAX_IMAGES:
-                    raise JobError("too_many_images", "more than %d images" % MAX_IMAGES)
                 try:
-                    with Image.open(path) as im:
-                        clean = im.convert("RGB")
-                    clean.info.clear()
-                    clean.save(work / "img" / ("%04d.png" % len(names)))
-                    names.append(rel)
-                except Exception:
-                    rejected.append({"file": rel, "reason": "unreadable image"})
+                    with open_image(path):
+                        pass  # header only
+                except Exception as e:
+                    entries.append((rel, None, refusal(e)))
+                    continue
+                readable += 1
+                if readable > MAX_IMAGES:
+                    raise JobError("too_many_images", "more than %d images" % MAX_IMAGES)
+                entries.append((rel, path, None))
+    if readable and not env("LOCAL_VLM_BASE_URL"):  # nothing to fall back on: fail before the work, not after it
+        Colab().check_token()
+
+    def clean(entry):
+        index, (_, path, reason) = entry
+        if path is None:
+            return reason
+        try:
+            with open_image(path) as im:
+                copy = im.convert("RGB")
+            copy.info.clear()
+            copy.save(work / "staging" / ("%d.png" % index))
+        except Exception as e:
+            return refusal(e)
+
+    pool = ThreadPoolExecutor(INTAKE_WORKERS)
+    try:
+        reasons = list(pool.map(clean, enumerate(entries)))
+    finally:  # on a cancel: drop what has not started, wait for the images in progress
+        pool.shutdown(cancel_futures=True)
+    names, rejected = [], []
+    for index, ((rel, _, _), reason) in enumerate(zip(entries, reasons)):
+        if reason:
+            rejected.append({"file": rel, "reason": reason})
+        else:
+            os.replace(work / "staging" / ("%d.png" % index), work / "img" / ("%04d.png" % len(names)))
+            names.append(rel)
     return names, rejected
 
 
@@ -626,8 +689,36 @@ def verify_runtime(colab, intent, timeout):
     return session
 
 
-def cold_setup(session, intent, state):
-    """Cache restore, packages, model server, cache push. -> (cache status, cache note)."""
+def report_cache(report, cache):
+    if cache.status != "miss":  # "miss" is not settled until the save
+        report["cache"] = cache.status
+    if cache.status == "fallback_cold":
+        report["cache_note"] = cache.note
+
+
+def save_cache(cache, cancel, report):
+    """The optional save, after the result is held. A cancel or the deadline cuts it off without failing the job.
+    -> False when the runtime must not be handed on."""
+    reusable, cut = True, "save: cut off by a signal or the deadline"
+    try:
+        try:
+            cancel.saving = True
+            if not cancel.stop.is_set():
+                reusable = cache.push()
+            elif cache.status in ("miss", "fallback_cold"):
+                cache.fall_back(cut)
+        finally:
+            cancel.saving = False
+    except (Abort, KeyboardInterrupt):
+        reusable = False  # the kernel may still be busy
+        if cache.status != "stored":
+            cache.fall_back(cut)
+    report_cache(report, cache)
+    return reusable
+
+
+def cold_setup(session, intent, state, report):
+    """Cache restore, packages, model server. -> the Cache, whose save is still to come."""
     kernel = session.kernel
     session.proxy.mkdir(BASE)
     for name in ("remote_infer.py", "drive_cache.py"):
@@ -651,6 +742,7 @@ def cold_setup(session, intent, state):
     cache = drive_cache.Cache(env("DRIVE_TOKEN_PATH"), state, intent["sku"], key, step, put,
                               lambda name: session.proxy.read_json(BASE + "/" + name), purge)
     cache.restore()  # leaves no token on the VM, or raises
+    report_cache(report, cache)
 
     def install(force):
         args = ["-m", "pip", "install", "-q"] + (["--force-reinstall"] if force else []) + [vllm_package()]
@@ -670,9 +762,9 @@ def cold_setup(session, intent, state):
                    "shutil.rmtree(%r, ignore_errors=True)" % (BASE + "-compile"), 120)
         install(force=True)
         serve()
-    session.refresh_proxy()
-    cache.push()
-    return cache.status, cache.note
+    report_cache(report, cache)
+    session.refresh_proxy()  # installing and loading can be long
+    return cache
 
 
 def upload_job(session, work, count, groups, parity):
@@ -720,12 +812,13 @@ def adopt(colab, state):
     return None
 
 
-def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report):
+def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report, cancel):
     """-> remote_infer result, or None when no runtime could be had. Sets report accelerator/cache/cleanup."""
     colab = Colab()
     import websocket  # noqa: F401  fail before a runtime is rented, not after
     colab.authenticate()  # before a warm lease is touched or an intent written
     race, intent, session, result = Race(colab, state), None, None, None
+    cache, reusable = None, True
     try:
         warm = adopt(colab, state)
         if warm:
@@ -740,19 +833,19 @@ def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report
             intent, session = won
         report["accelerator"] = intent["sku"]
         if not warm:
-            report["cache"], note = cold_setup(session, intent, state)
-            if report["cache"] == "fallback_cold":
-                report["cache_note"] = note
-            session.refresh_proxy()  # packing and uploading can be long
+            cache = cold_setup(session, intent, state, report)
         upload_job(session, work, count, groups, parity)
         session.kernel.run("import subprocess, sys\nsubprocess.run([sys.executable, %r, %r, 'http://127.0.0.1:8000', %r], "
                            "check=True)" % (BASE + "/remote_infer.py", BASE + "/job", model_name()), timeout)
         session.refresh_proxy()
         result = session.proxy.read_json(BASE + "/job/results.json")
+        cancel.held = True
+        if cache:
+            reusable = save_cache(cache, cancel, report)
         return result
     finally:
         with ignore_signals():
-            cleanup(colab, state, race, intent, session, result is not None, own_ticket, report)
+            cleanup(colab, state, race, intent, session, result is not None and reusable, own_ticket, report)
 
 
 def cleanup(colab, state, race, intent, session, succeeded, own_ticket, report):
@@ -797,10 +890,12 @@ def ignore_signals():
 
 # ---- commands ----
 
-def measure_contrast(work, count, out):
+def measure_contrast(work, count, out, stop):
     from PIL import Image
     import contrast
     for i in range(count):
+        if stop.is_set():
+            return
         try:
             with Image.open(work / "img" / ("%04d.png" % i)) as im:
                 out[i] = contrast.measure(im)
@@ -843,11 +938,11 @@ def write_report(out_dir, report):
     (out_dir / "SHA256SUMS").write_text("%s  report.json\n" % hashlib.sha256(data).hexdigest())
 
 
-def inspect_images(work, names, groups, parity, state, own_ticket, timeout, report):
+def inspect_images(work, names, groups, parity, state, own_ticket, timeout, report, cancel):
     fallback = env("LOCAL_VLM_BASE_URL")
     result, failure = None, None
     try:
-        result = run_on_colab(work, len(names), groups, parity, state, own_ticket, timeout, report)
+        result = run_on_colab(work, len(names), groups, parity, state, own_ticket, timeout, report, cancel)
     except (JobError, ApiError, OSError, ValueError, KeyError, ImportError) as e:
         if report["accelerator"] or not fallback:
             raise
@@ -858,18 +953,25 @@ def inspect_images(work, names, groups, parity, state, own_ticket, timeout, repo
         report["accelerator"] = "local-openai-compat"
         ask = remote_infer.chat_client(fallback, env("LOCAL_VLM_MODEL", model_name()))
         result = remote_infer.run(ask, work / "img", groups, parity)
+        cancel.held = True
     return result
 
 
 def command_run(input_dir, out_dir, timeout):
+    cancel = Cancel()
+    before = {s: signal.signal(s, cancel) for s in CANCELS}
+    try:
+        return run_job(input_dir, out_dir, timeout, cancel)
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+
+
+def run_job(input_dir, out_dir, timeout, cancel):
     out_dir = Path(out_dir)
     report = {"status": "failed", "accelerator": None, "cache": None, "cache_note": None, "contrast_check": None, "parity": None,
               "flagged": [], "images": [], "runtime_cleanup": "not_started", "rejected_inputs": []}
 
-    def on_signal(signum, frame):
-        raise Abort()
-    for s in (signal.SIGTERM, signal.SIGALRM):
-        signal.signal(s, on_signal)
     try:
         try:  # before any lock or GPU: results that cannot be written must not cost anything
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -887,7 +989,8 @@ def command_run(input_dir, out_dir, timeout):
                 import contrast  # noqa: F401  a missing numpy is reported here, not from the measuring thread
                 groups, parity, screens = layout(names)
                 measured, result, ticket = {}, None, None
-                measuring = threading.Thread(target=measure_contrast, args=(work, len(names), measured), daemon=True)
+                measuring = threading.Thread(target=measure_contrast, args=(work, len(names), measured, cancel.stop),
+                                             daemon=True)
                 measuring.start()
                 state = state_dir()
                 try:
@@ -898,15 +1001,19 @@ def command_run(input_dir, out_dir, timeout):
                             sweep_intents(Colab, state)
                         signal.alarm(timeout)
                         try:
-                            result = inspect_images(work, names, groups, parity, state, ticket_path.name, timeout, report)
+                            result = inspect_images(work, names, groups, parity, state, ticket_path.name, timeout, report,
+                                                    cancel)
                         finally:
                             signal.alarm(0)
                 finally:
+                    cancel.held = True  # from here a cancel only stops the measuring
                     if ticket is not None:
                         ticket_path.unlink(missing_ok=True)
                         os.close(ticket)
-                    measuring.join()
-                    merge(report, names, screens, result, measured)
+                    while measuring.is_alive() and not cancel.stop.is_set():
+                        measuring.join(0.1)
+                    measuring.join(1)  # the image in progress
+                    merge(report, names, screens, result, dict(measured))
     except Abort:
         report["error"] = {"code": "aborted", "message": "deadline or SIGTERM"}
     except KeyboardInterrupt:
