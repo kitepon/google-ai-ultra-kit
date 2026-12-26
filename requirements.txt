@@ -1,0 +1,4 @@
+Pillow>=10.1
+numpy
+websocket-client
+zstandard  # preinstalled on Colab; lets the offline tests round-trip the cache archive

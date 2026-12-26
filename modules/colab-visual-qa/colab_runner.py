@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""Batch visual inspection of screenshots on a Colab GPU through the official Public Colab API.
+
+  colab_runner.py run <input_dir> --out <out_dir>   # inspect; writes report.json and SHA256SUMS
+  colab_runner.py sweep                             # release runtimes left behind by a crashed run
+
+Env: COLAB_TOKEN_PATH, GOOGLE_CLOUD_QUOTA_PROJECT, DRIVE_TOKEN_PATH (optional cache), LOCAL_VLM_BASE_URL and
+LOCAL_VLM_MODEL (optional fallback), STATE_DIR (~/.cache/ultra-kit/colab-qa), VLM_MODEL, VLLM_PACKAGE,
+RACE_WINDOW_SECONDS (180), HANDOFF_GRACE_SECONDS (180).
+"""
+import argparse, base64, contextlib, fcntl, fnmatch, hashlib, http.client, json, os, re, signal, sys, tarfile
+import tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import drive_cache, remote_infer  # noqa: E402  (siblings; the folder name is not a Python package)
+# contrast (numpy), Pillow and websocket-client are imported inside "run", so --help and sweep need only the stdlib
+
+COLAB_HOST = "colaboratory.googleapis.com"
+# name -> (accelerator, shape) of runtimeSpec. Order is the tie-break.
+SKUS = {"G4": ("G4", "SHAPE_STANDARD"), "A100-80GB": ("A100", "SHAPE_HIGHMEM"), "H100": ("H100", "SHAPE_STANDARD")}
+MIN_VRAM_MIB = 75000
+POLL, DRAIN_WINDOW, ORPHAN_AGE = 3, 300, 600
+WARM_MAX_AGE, VM_LIFETIME, WATCHDOG_MARGIN = 4800, 7800, 600
+MAX_IMAGES, PART = 200, 8 << 20
+BASE = "/content/ukit"
+EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+SECRET_NAMES = (".env*", "*.pem", "*.key", "*secret*", "*token*", "*credential*")
+TICKET = re.compile(r"[0-9]{19}-[0-9]+")
+
+
+class Abort(BaseException):
+    """SIGTERM or the job deadline. BaseException so that no "except Exception" swallows it."""
+
+
+class JobError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+
+
+class ApiError(Exception):
+    def __init__(self, status):
+        super().__init__("Colab API HTTP %s" % status)
+        self.status = status
+
+
+def env(name, default=None):
+    return os.environ.get(name) or default
+
+
+def model_name():
+    return env("VLM_MODEL", "Qwen/Qwen3.8-27B")
+
+
+def vllm_package():
+    return env("VLLM_PACKAGE", "vllm==0.34.0")
+
+
+def state_dir():
+    path = Path(env("STATE_DIR", "~/.cache/ultra-kit/colab-qa")).expanduser()
+    for d in (path, path / "queue", path / "intents"):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    return path
+
+
+def save_json(path, value):
+    """Durable atomic write."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def load_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ---- Public Colab API ----
+
+class Colab:
+    def __init__(self, token_path=None, quota_project=None, send=None):
+        self.token_path = token_path or env("COLAB_TOKEN_PATH")
+        self.project = quota_project or env("GOOGLE_CLOUD_QUOTA_PROJECT")
+        if not (self.token_path and self.project):
+            raise JobError("config", "COLAB_TOKEN_PATH and GOOGLE_CLOUD_QUOTA_PROJECT are required")
+        self.send = send or drive_cache.http
+        self.token, self.minted = None, 0
+
+    def authenticate(self):
+        try:
+            self.token, self.minted = drive_cache.access_token(self.token_path, self.send), time.monotonic()
+        except (OSError, ValueError, KeyError, TypeError) as e:  # HTTPError is an OSError
+            if hasattr(e, "close"):
+                e.close()
+            raise JobError("auth", "Colab OAuth token failed (%s); sign in again with: python3 "
+                           "modules/colab-visual-qa/consent.py --scope colab --client-secret <client.json> --out %s"
+                           % (drive_cache.why(e), self.token_path))
+
+    def call(self, method, path, params=None, body=None):
+        if self.token is None or time.monotonic() - self.minted > 2400:
+            self.authenticate()
+        url = "https://%s/v1beta/%s" % (COLAB_HOST, path)
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        # the quota project header goes to this host only
+        headers = {"Authorization": "Bearer " + self.token, "x-goog-user-project": self.project,
+                   "Content-Type": "application/json"}
+        try:
+            _, data = self.send(method, url, headers, None if body is None else json.dumps(body).encode())
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise ApiError(e.code)
+        return json.loads(data) if data else {}
+
+    def create(self, intent):
+        accelerator, shape = SKUS[intent["sku"]]
+        return self.call("POST", "runtimes", {"runtimeId": intent["runtime"].split("/")[1], "requestId": intent["id"]},
+                         {"runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": accelerator, "shape": shape}})
+
+    def get(self, name):
+        """The resource, or None when the service answers 404."""
+        try:
+            return self.call("GET", name)
+        except ApiError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def delete(self, name, tries=10):
+        """True only when a GET answered 404 after the DELETE (teardown is asynchronous)."""
+        for attempt in range(tries):
+            try:
+                if self.get(name) is None:
+                    return True
+                if attempt % 3 == 0:
+                    try:
+                        self.call("DELETE", name)
+                    except ApiError as e:
+                        if e.status != 404:
+                            raise
+            except (ApiError, JobError, OSError, ValueError):
+                pass
+            if attempt + 1 < tries:
+                time.sleep(POLL)
+        return False
+
+    def connection(self, name):
+        info = (self.get(name) or {}).get("connectionInfo") or {}
+        if not (info.get("url") and info.get("token")):
+            raise JobError("connection", "runtime has no connection info")
+        return info["url"].rstrip("/"), info["token"]
+
+
+# ---- runtime proxy: contents API and Jupyter kernel ----
+
+class Proxy:
+    """One keep-alive connection to the runtime's Jupyter server."""
+
+    def __init__(self, url, token):
+        self.url, self.token = url, token
+        parsed = urllib.parse.urlsplit(url)
+        self.host, self.prefix = parsed.netloc, parsed.path.rstrip("/")
+        self.secure = parsed.scheme != "http"  # Colab is always https
+        self.connection = None
+        self.headers = {"X-Colab-Runtime-Proxy-Token": token, "X-Colab-Client-Agent": "colab-cli",
+                        "Content-Type": "application/json"}
+
+    def request(self, method, path, body=None, params=None):
+        query = urllib.parse.urlencode({"authuser": "0", "colab-runtime-proxy-token": self.token, **(params or {})})
+        data = None if body is None else json.dumps(body).encode()
+        if self.connection is None:
+            kind = http.client.HTTPSConnection if self.secure else http.client.HTTPConnection
+            self.connection = kind(self.host, timeout=300)
+        try:
+            self.connection.request(method, "%s/api/%s?%s" % (self.prefix, path, query), data, self.headers)
+            response = self.connection.getresponse()
+            answer = response.read()
+        except (OSError, http.client.HTTPException):
+            self.close()
+            raise
+        if response.status >= 300:
+            raise JobError("runtime_http", "runtime proxy HTTP %d" % response.status)
+        return json.loads(answer) if answer else None
+
+    def write(self, path, data):
+        self.request("PUT", "contents/" + path.lstrip("/"),
+                     {"type": "file", "format": "base64", "content": base64.b64encode(data).decode()})
+
+    def write_json(self, path, value):
+        self.write(path, json.dumps(value).encode())
+
+    def mkdir(self, path):
+        self.request("PUT", "contents/" + path.lstrip("/"), {"type": "directory"})
+
+    def read_json(self, path):
+        found = self.request("GET", "contents/" + path.lstrip("/"), params={"type": "file", "format": "text", "content": "1"})
+        return json.loads(found["content"])
+
+    def close(self):
+        if self.connection:
+            self.connection.close()
+            self.connection = None
+
+
+class Kernel:
+    def __init__(self, proxy, kernel_id=None):
+        import websocket  # websocket-client
+        self.id = kernel_id or proxy.request("POST", "kernels", {})["id"]
+        self.session = uuid.uuid4().hex
+        query = urllib.parse.urlencode({"session_id": self.session, "authuser": "0",
+                                        "colab-runtime-proxy-token": proxy.token})
+        self.socket = websocket.create_connection(
+            "%s://%s%s/api/kernels/%s/channels?%s" % ("wss" if proxy.secure else "ws", proxy.host, proxy.prefix, self.id, query),
+            header=["%s: %s" % (k, v) for k, v in proxy.headers.items() if k.startswith("X-")], timeout=30)
+        self.timeout_error = websocket.WebSocketTimeoutException
+
+    def run(self, code, timeout=900):
+        """Runs one cell and returns its stdout. Raises on a kernel error, timeout or lost connection."""
+        msg_id = uuid.uuid4().hex
+        self.socket.send(json.dumps({
+            "channel": "shell", "metadata": {}, "parent_header": {}, "buffers": [],
+            "header": {"msg_id": msg_id, "msg_type": "execute_request", "session": self.session, "username": "ukit",
+                       "version": "5.3"},
+            "content": {"code": code, "silent": False, "store_history": False, "allow_stdin": False,
+                        "user_expressions": {}, "stop_on_error": True}}))
+        deadline, out, failed, idle, replied = time.monotonic() + timeout, [], None, False, False
+        while not (idle and replied):
+            if time.monotonic() > deadline:
+                raise JobError("kernel_timeout")
+            try:
+                raw = self.socket.recv()
+            except self.timeout_error:
+                self.socket.ping()
+                continue
+            if not raw:
+                raise JobError("kernel_lost")
+            message = json.loads(raw)
+            if message.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            kind, content = message["header"]["msg_type"], message.get("content", {})
+            if kind == "stream" and content.get("name") == "stdout":
+                out.append(content.get("text", ""))
+            elif kind == "error":
+                failed = content.get("ename", "Error")
+            elif kind == "status" and content.get("execution_state") == "idle":
+                idle = True
+            elif kind == "execute_reply":
+                replied = True
+                if content.get("status") != "ok":
+                    failed = failed or content.get("ename", "Error")
+        if failed:
+            raise JobError("remote_step", "remote step failed: " + failed)
+        return "".join(out)
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self.socket.close()
+
+
+# ---- intents, race, sweep ----
+
+def intent_path(state, intent):
+    return state / "intents" / (intent["id"] + ".json")
+
+
+def drop_intent(state, intent):
+    intent_path(state, intent).unlink(missing_ok=True)
+
+
+def release(colab, state, intent):
+    if colab.delete(intent["runtime"]):
+        drop_intent(state, intent)
+        return True
+    return False
+
+
+def operation_state(colab, intent):
+    """(done, error) of the create operation; (None, None) when it is unknown."""
+    if not intent.get("operation"):
+        return None, None
+    op = colab.get(intent["operation"])
+    if op is None:
+        return None, None
+    return bool(op.get("done")), op.get("error")
+
+
+class Race:
+    """Every SKU is requested at once; one verified runtime is used and every other one is deleted."""
+
+    def __init__(self, colab, state):
+        self.colab, self.state, self.flying, self.thread = colab, state, {}, None
+        self.outcomes, self.mine = {}, []
+
+    def submit(self):
+        for sku in SKUS:
+            request_id = str(uuid.uuid4())
+            intent = {"id": request_id, "sku": sku, "runtime": "runtimes/ukit-" + uuid.UUID(request_id).hex,
+                      "operation": None, "created_at": time.time()}
+            save_json(intent_path(self.state, intent), intent)  # on disk before anything can be allocated
+            self.mine.append(intent)
+            try:
+                op = self.colab.create(intent)
+            except ApiError as e:
+                self.outcomes[sku] = "HTTP %s" % e.status
+                if e.status in (429, 503) or (400 <= e.status < 500 and e.status not in (408, 409)):
+                    drop_intent(self.state, intent)  # refused: nothing will appear
+                continue
+            except (JobError, OSError, ValueError) as e:
+                self.outcomes[sku] = type(e).__name__  # outcome unknown: the intent stays for a sweep
+                continue
+            intent["operation"] = op.get("name")
+            save_json(intent_path(self.state, intent), intent)
+            self.flying[sku] = {"intent": intent, "since": time.monotonic()}
+
+    def poll(self):
+        """One pass: intents whose operation finished successfully, removed from flying."""
+        ready = []
+        for sku in list(self.flying):
+            intent = self.flying[sku]["intent"]
+            try:
+                done, error = operation_state(self.colab, intent)
+            except (ApiError, JobError, OSError, ValueError):
+                continue
+            if not done:
+                continue
+            del self.flying[sku]
+            if error:
+                self.outcomes[sku] = "operation error %s" % error.get("code")
+                drop_intent(self.state, intent)
+            else:
+                ready.append(intent)
+        return ready
+
+    def winner(self, window, verify):
+        """(intent, session) of the first runtime that passes verify, or None."""
+        deadline, ready = time.monotonic() + window, []
+        self.submit()
+        while True:
+            ready += self.poll()
+            while ready:
+                intent = ready.pop(0)
+                try:
+                    session = verify(intent)
+                except Exception as e:  # including websocket errors: try the next runtime
+                    self.outcomes[intent["sku"]] = "rejected: %s" % e
+                    release(self.colab, self.state, intent)
+                    continue
+                self.drain(ready)
+                return intent, session
+            if not self.flying or time.monotonic() > deadline:
+                return None
+            time.sleep(POLL)
+
+    def drain(self, extra):
+        """Delete losers as they arrive. The API cannot cancel an operation, so wait (bounded) until it is done."""
+        def loop(extra):
+            for intent in extra:
+                release(self.colab, self.state, intent)
+            while self.flying and any(time.monotonic() < f["since"] + DRAIN_WINDOW for f in self.flying.values()):
+                for intent in self.poll():
+                    release(self.colab, self.state, intent)
+                if self.flying:
+                    time.sleep(POLL)
+        self.thread = threading.Thread(target=loop, args=(list(extra),), daemon=True)
+        self.thread.start()
+
+    def finish(self, keep=None):
+        """Waits for the drain and releases what an interrupted race left. -> True when nothing but keep remains.
+        Whatever is still flying or unconfirmed keeps its intent file for the next sweep."""
+        if self.thread is None and self.flying:
+            self.drain([])
+        if self.thread:
+            self.thread.join(DRAIN_WINDOW + 60)
+        clean = True
+        for intent in self.mine:
+            if intent["id"] == keep or not intent_path(self.state, intent).exists():
+                continue
+            # only an allocation that is known to have finished can be confirmed gone
+            if intent["sku"] in self.flying or not intent.get("operation") or not release(self.colab, self.state, intent):
+                clean = False
+        return clean
+
+
+def lease_path(state):
+    return state / "warm_lease.json"
+
+
+def live_lease(state):
+    lease = load_json(lease_path(state))
+    if lease and time.time() < lease.get("expires", 0) and time.time() - lease.get("created_at", 0) < WARM_MAX_AGE:
+        return lease
+    lease_path(state).unlink(missing_ok=True)  # its intent stays and is swept
+    return None
+
+
+def sweep_intents(colab_factory, state):
+    """Releases every runtime recorded on disk except the warm one. Caller holds runner.lock."""
+    result = {"swept_intents": 0, "confirmed_404": 0, "still_in_flight": 0}
+    lease = live_lease(state)
+    paths = [p for p in sorted((state / "intents").glob("*.json")) if not (lease and p.stem == lease["intent"]["id"])]
+    if not paths:
+        return result
+    colab = colab_factory()
+    colab.authenticate()  # one clear sign-in error instead of every intent looking "in flight"
+    for path in paths:
+        intent = load_json(path)
+        if not intent:
+            continue
+        result["swept_intents"] += 1
+        try:
+            done, error = operation_state(colab, intent)
+            if done is False:
+                gone = False  # may still allocate
+            elif error:
+                gone = True
+            elif colab.get(intent["runtime"]) is not None:
+                gone = colab.delete(intent["runtime"])
+            else:
+                # absent: final once the operation is done, else only after the grace period
+                gone = done is True or time.time() - intent["created_at"] > ORPHAN_AGE
+        except (ApiError, JobError, OSError, ValueError, KeyError):
+            gone = False
+        if gone:
+            path.unlink(missing_ok=True)
+            result["confirmed_404"] += 1
+        else:
+            result["still_in_flight"] += 1
+    return result
+
+
+# ---- queue ----
+
+def take_ticket(state):
+    """A file whose flock the kernel releases however this process dies."""
+    name = "%019d-%d" % (time.time_ns(), os.getpid())
+    tmp = state / "queue" / (".tmp-" + name)
+    fd = os.open(tmp, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.rename(tmp, state / "queue" / name)
+    return fd, state / "queue" / name
+
+
+def probe_queue(state, own=None):
+    """(number of live waiters, dead tickets removed)."""
+    waiting = removed = 0
+    for path in (state / "queue").iterdir():
+        if not TICKET.fullmatch(path.name) or path.name == own:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            path.unlink(missing_ok=True)
+            removed += 1
+        except BlockingIOError:
+            waiting += 1
+        finally:
+            os.close(fd)
+    return waiting, removed
+
+
+@contextlib.contextmanager
+def runner_lock(state, blocking=True):
+    fd = os.open(state / "runner.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+# ---- intake ----
+
+def intake(input_dir, work):
+    """Copies the screenshots as metadata-free work/img/NNNN.png. -> (relative names, rejected)."""
+    from PIL import Image
+    root, names, rejected = Path(input_dir), [], []
+    (work / "img").mkdir(parents=True)
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        links = [d for d in dirs if os.path.islink(os.path.join(folder, d))]
+        for name in sorted(files + links):
+            path = Path(folder) / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                rejected.append({"file": rel, "reason": "symlink"})
+            elif any(fnmatch.fnmatch(part.lower(), pattern) for part in rel.split("/") for pattern in SECRET_NAMES):
+                rejected.append({"file": rel, "reason": "secret-like name"})
+            elif name.lower().endswith(EXTENSIONS):
+                if len(names) >= MAX_IMAGES:
+                    raise JobError("too_many_images", "more than %d images" % MAX_IMAGES)
+                try:
+                    with Image.open(path) as im:
+                        clean = im.convert("RGB")
+                    clean.info.clear()
+                    clean.save(work / "img" / ("%04d.png" % len(names)))
+                    names.append(rel)
+                except Exception:
+                    rejected.append({"file": rel, "reason": "unreadable image"})
+    return names, rejected
+
+
+def layout(names):
+    """groups (same folder) and parity entries from <screen>/<platform>-<class>/<state>.<ext>."""
+    folders = [n.rpartition("/")[0] for n in names]
+    group_ids = {f: i for i, f in enumerate(dict.fromkeys(folders))}
+    screens, states, parity, seen = {}, {}, [], set()
+    for name in names:
+        parts, entry = name.split("/"), None
+        if len(parts) >= 3:
+            platform, _, cls = parts[-2].partition("-")
+            if platform in remote_infer.PLATFORMS and cls in remote_infer.CLASSES:
+                c, p = remote_infer.CLASSES.index(cls), remote_infer.PLATFORMS.index(platform)
+                if p in remote_infer.REFERENCE[c]:
+                    screen = screens.setdefault("/".join(parts[:-2]), len(screens))
+                    state = states.setdefault(Path(parts[-1]).stem, len(states))
+                    entry = [screen, c, p, state]
+        if entry and tuple(entry) in seen:
+            entry = None
+        if entry:
+            seen.add(tuple(entry))
+        parity.append(entry)
+    return [group_ids[f] for f in folders], parity, list(screens)
+
+
+# ---- one job on Colab ----
+
+WATCHDOG = """import os, threading, time
+os.makedirs(%(base)r, exist_ok=True)
+open(%(base)r + '/deadline', 'w').write(str(time.time() + %(seconds)d))
+from google.colab import runtime
+def ukit_watch(start=time.time()):
+    try:
+        deadline = float(open(%(base)r + '/deadline').read())
+    except (OSError, ValueError):
+        deadline = start + 3600
+    if time.time() > min(deadline, start + %(lifetime)d):
+        runtime.unassign()
+    else:
+        t = threading.Timer(10, ukit_watch); t.daemon = True; t.start()
+ukit_watch()
+"""
+
+SERVE = """import os, subprocess, sys, time, urllib.request
+env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS='1', TQDM_DISABLE='1',
+           VLLM_CACHE_ROOT=%(cache)r + '/vllm', TRITON_CACHE_DIR=%(cache)r + '/triton', TORCHINDUCTOR_CACHE_DIR=%(cache)r + '/inductor')
+ukit_server = subprocess.Popen(['vllm', 'serve', %(model)r, '--host', '127.0.0.1', '--port', '8000', '--max-model-len', '32768',
+    '--limit-mm-per-prompt', '{"image": 4}', '--no-enable-prefix-caching', '--mm-processor-cache-gb', '0'],
+    env=env, stdout=open(%(base)r + '/server.log', 'ab'), stderr=subprocess.STDOUT, start_new_session=True)
+while True:
+    assert ukit_server.poll() is None, 'model server exited'
+    try:
+        urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=5).close()
+        break
+    except OSError:
+        time.sleep(3)
+"""
+
+ALIVE = "import urllib.request\nurllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=10).close()"
+WIPE = "import shutil, os\nshutil.rmtree(%r, ignore_errors=True)\nassert not os.path.exists(%r)" % (BASE + "/job", BASE + "/job")
+
+
+def set_deadline(kernel, seconds):
+    kernel.run("import time\nopen(%r, 'w').write(str(time.time() + %d))" % (BASE + "/deadline", seconds), 60)
+
+
+class Session:
+    def __init__(self, colab, intent, kernel_id=None):
+        self.colab, self.intent = colab, intent
+        self.proxy = Proxy(*colab.connection(intent["runtime"]))
+        self.kernel = Kernel(self.proxy, kernel_id)
+
+    def refresh_proxy(self):
+        """The proxy token is short-lived: fetch a new one before using the contents API after a long step."""
+        self.proxy.close()
+        self.proxy = Proxy(*self.colab.connection(self.intent["runtime"]))
+
+    def close(self):
+        self.kernel.close()
+        self.proxy.close()
+
+
+def verify_runtime(colab, intent, timeout):
+    """Right machine, enough VRAM, watchdog armed. Runs before any screenshot leaves this host."""
+    accelerator, shape = SKUS[intent["sku"]]
+    spec = (colab.get(intent["runtime"]) or {}).get("runtimeSpec") or {}
+    if spec.get("accelerator") != accelerator or (shape == "SHAPE_HIGHMEM" and spec.get("shape") != shape):
+        raise JobError("gpu_shape", "runtime shape %s" % spec)
+    session = Session(colab, intent)
+    try:
+        lines = session.kernel.run("import subprocess\nprint(subprocess.check_output(['nvidia-smi', "
+                                   "'--query-gpu=memory.total', '--format=csv,noheader,nounits'], text=True))", 90).split()
+        if not lines or not all(x.isdigit() for x in lines) or min(map(int, lines)) < MIN_VRAM_MIB:
+            raise JobError("gpu_shape", "VRAM %s MiB" % lines)
+        session.kernel.run(WATCHDOG % {"base": BASE, "seconds": timeout + WATCHDOG_MARGIN, "lifetime": VM_LIFETIME}, 60)
+    except BaseException:
+        session.close()
+        raise
+    return session
+
+
+def cold_setup(session, intent, state):
+    """Cache restore, packages, model server, cache push. -> (cache status, cache note)."""
+    kernel = session.kernel
+    session.proxy.mkdir(BASE)
+    for name in ("remote_infer.py", "drive_cache.py"):
+        session.proxy.write(BASE + "/" + name, (HERE / name).read_bytes())
+    identity = kernel.run("import sys, subprocess\nprint(sys.version)\nprint(subprocess.check_output(['nvidia-smi', "
+                          "'--query-gpu=name,driver_version', '--format=csv,noheader'], text=True))", 90)
+    key = hashlib.sha256(json.dumps([identity, vllm_package(), model_name()]).encode()).hexdigest()
+
+    def step(name):
+        kernel.run("import subprocess, sys\nsubprocess.run([sys.executable, %r, %r, %r], check=True, timeout=900)"
+                   % (BASE + "/drive_cache.py", name, BASE), 960)
+
+    def put(name, value):
+        kernel.run("import os\nos.makedirs(%r, mode=0o700, exist_ok=True)" % (BASE + "/auth"), 60)
+        session.proxy.write_json(BASE + "/" + name, value)
+
+    def purge():
+        kernel.run("import os, shutil\nshutil.rmtree(%r, ignore_errors=True)\nassert not os.path.exists(%r)"
+                   % (BASE + "/auth", BASE + "/auth"), 60)
+
+    cache = drive_cache.Cache(env("DRIVE_TOKEN_PATH"), state, intent["sku"], key, step, put,
+                              lambda name: session.proxy.read_json(BASE + "/" + name), purge)
+    cache.restore()  # leaves no token on the VM, or raises
+
+    def install(force):
+        args = ["-m", "pip", "install", "-q"] + (["--force-reinstall"] if force else []) + [vllm_package()]
+        kernel.run("import subprocess, sys\nsubprocess.run([sys.executable] + %r, check=True)" % args, 1800)
+
+    def serve():
+        kernel.run(SERVE % {"cache": BASE + "-compile", "model": model_name(), "base": BASE}, 1800)
+
+    install(force=cache.pulled and cache.status != "hit")
+    try:
+        serve()
+    except JobError:
+        if cache.status != "hit":
+            raise
+        cache.forget()
+        kernel.run("import shutil\nif 'ukit_server' in globals():\n    ukit_server.kill()\n    ukit_server.wait()\n"
+                   "shutil.rmtree(%r, ignore_errors=True)" % (BASE + "-compile"), 120)
+        install(force=True)
+        serve()
+    session.refresh_proxy()
+    cache.push()
+    return cache.status, cache.note
+
+
+def upload_job(session, work, count, groups, parity):
+    archive = work / "job.tar"
+    (work / "request.json").write_text(json.dumps({"groups": groups, "parity": parity}))
+    with tarfile.open(archive, "w") as tar:
+        for i in range(count):
+            tar.add(work / "img" / ("%04d.png" % i), "img/%04d.png" % i)
+        tar.add(work / "request.json", "request.json")
+    session.kernel.run(WIPE, 60)
+    session.proxy.mkdir(BASE + "/job")
+    parts = 0
+    with open(archive, "rb") as f:
+        for chunk in iter(lambda: f.read(PART), b""):
+            session.proxy.write(BASE + "/job/part-%04d" % parts, chunk)
+            parts += 1
+    session.kernel.run(
+        "import shutil, tarfile, os\njob = %r\n"
+        "with open(job + '/job.tar', 'wb') as out:\n"
+        "    for i in range(%d):\n"
+        "        with open(job + '/part-%%04d' %% i, 'rb') as part:\n"
+        "            shutil.copyfileobj(part, out)\n"
+        "        os.remove(job + '/part-%%04d' %% i)\n"
+        "with tarfile.open(job + '/job.tar') as tar:\n"
+        "    tar.extractall(job, filter='data')\n" % (BASE + "/job", parts), 300)
+
+
+def adopt(colab, state):
+    """(intent, session, cache status) of the warm runtime, or None after releasing an unusable one."""
+    lease = live_lease(state)
+    if not lease:
+        return None
+    lease_path(state).unlink(missing_ok=True)  # from here a killed run leaves an ordinary orphan intent
+    intent = lease["intent"]
+    if lease.get("setup") == [model_name(), vllm_package()]:
+        session = None
+        try:
+            session = Session(colab, intent, lease["kernel_id"])
+            session.kernel.run(ALIVE, 60)
+            return intent, session
+        except Exception:
+            if session:
+                session.close()
+    release(colab, state, intent)
+    return None
+
+
+def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report):
+    """-> remote_infer result, or None when no runtime could be had. Sets report accelerator/cache/cleanup."""
+    colab = Colab()
+    import websocket  # noqa: F401  fail before a runtime is rented, not after
+    colab.authenticate()  # before a warm lease is touched or an intent written
+    race, intent, session, result = Race(colab, state), None, None, None
+    try:
+        warm = adopt(colab, state)
+        if warm:
+            intent, session = warm
+            report["cache"] = "warm"
+            set_deadline(session.kernel, timeout + WATCHDOG_MARGIN)
+        else:
+            won = race.winner(int(env("RACE_WINDOW_SECONDS", 180)), lambda i: verify_runtime(colab, i, timeout))
+            if not won:
+                report["colab_outcomes"] = race.outcomes
+                return None
+            intent, session = won
+        report["accelerator"] = intent["sku"]
+        if not warm:
+            report["cache"], note = cold_setup(session, intent, state)
+            if report["cache"] == "fallback_cold":
+                report["cache_note"] = note
+            session.refresh_proxy()  # packing and uploading can be long
+        upload_job(session, work, count, groups, parity)
+        session.kernel.run("import subprocess, sys\nsubprocess.run([sys.executable, %r, %r, 'http://127.0.0.1:8000', %r], "
+                           "check=True)" % (BASE + "/remote_infer.py", BASE + "/job", model_name()), timeout)
+        session.refresh_proxy()
+        result = session.proxy.read_json(BASE + "/job/results.json")
+        return result
+    finally:
+        with ignore_signals():
+            cleanup(colab, state, race, intent, session, result is not None, own_ticket, report)
+
+
+def cleanup(colab, state, race, intent, session, succeeded, own_ticket, report):
+    """WARM_LEASED when another run is queued, else delete and confirm 404. Always drains the losers."""
+    handed = False
+    if intent and session and succeeded and time.time() - intent["created_at"] < WARM_MAX_AGE \
+            and probe_queue(state, own_ticket)[0]:
+        try:
+            grace = int(env("HANDOFF_GRACE_SECONDS", 180))
+            session.kernel.run(WIPE, 60)
+            set_deadline(session.kernel, grace)
+            save_json(lease_path(state), {"intent": intent, "kernel_id": session.kernel.id, "created_at": intent["created_at"],
+                                          "expires": time.time() + grace, "setup": [model_name(), vllm_package()]})
+            handed = True
+        except Exception:
+            pass  # the job succeeded; just delete the runtime
+    if session:
+        session.close()
+    used = intent is not None
+    if intent and not handed:
+        released = release(colab, state, intent)
+    else:
+        released = True
+    released = race.finish(intent["id"] if intent else None) and released
+    if not released:
+        report["runtime_cleanup"] = "stop_unconfirmed"
+    elif handed:
+        report["runtime_cleanup"] = "handed_off"
+    elif used or any(i.get("operation") for i in race.mine):  # something was allocated
+        report["runtime_cleanup"] = "confirmed_404"
+
+
+@contextlib.contextmanager
+def ignore_signals():
+    old = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
+# ---- commands ----
+
+def measure_contrast(work, count, out):
+    from PIL import Image
+    import contrast
+    for i in range(count):
+        try:
+            with Image.open(work / "img" / ("%04d.png" % i)) as im:
+                out[i] = contrast.measure(im)
+        except Exception:
+            out[i] = None
+
+
+def merge(report, names, screens, result, measured):
+    import contrast
+    images, flagged = [], []
+    for i, name in enumerate(names):
+        model = (result or {}).get("images", {}).get("%04d.png" % i, {"error": True})
+        pixels = measured.get(i)
+        findings = list(model.get("findings", [])) + (pixels[0] if pixels else [])
+        status = "error" if model.get("error") or pixels is None else "ok"
+        images.append({"file": name, "status": status, "pass2": model.get("pass2"), "findings": findings})
+        if findings:
+            flagged.append(name)
+    report["images"], report["flagged"] = images, flagged
+    good = [m for m in measured.values() if m]
+    report["contrast_check"] = {"method": contrast.METHOD, "images_measured": len(good),
+                                "errors": len(names) - len(good), "text_boxes": sum(m[1] for m in good),
+                                "skipped_narrow": sum(m[2] for m in good)}
+    parity = (result or {}).get("parity")
+    if parity:
+        for f in parity["findings"]:
+            f["screen"] = screens[f["screen"]]
+            f["images"] = [names[i] for i in f["images"]]
+    report["parity"] = parity
+    if result:
+        ok = all(i["status"] == "ok" for i in images) and not (parity and parity["errors"])
+        report["status"] = "complete" if ok else "partial"
+
+
+def write_report(out_dir, report):
+    data = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode()
+    tmp = out_dir / "report.json.tmp"
+    tmp.write_bytes(data)
+    os.replace(tmp, out_dir / "report.json")
+    (out_dir / "SHA256SUMS").write_text("%s  report.json\n" % hashlib.sha256(data).hexdigest())
+
+
+def inspect_images(work, names, groups, parity, state, own_ticket, timeout, report):
+    fallback = env("LOCAL_VLM_BASE_URL")
+    result, failure = None, None
+    try:
+        result = run_on_colab(work, len(names), groups, parity, state, own_ticket, timeout, report)
+    except (JobError, ApiError, OSError, ValueError, KeyError, ImportError) as e:
+        if report["accelerator"] or not fallback:
+            raise
+        failure = e
+    if result is None:
+        if not fallback:
+            raise JobError("colab_unavailable", "no Colab runtime: %s" % (failure or report.get("colab_outcomes")))
+        report["accelerator"] = "local-openai-compat"
+        ask = remote_infer.chat_client(fallback, env("LOCAL_VLM_MODEL", model_name()))
+        result = remote_infer.run(ask, work / "img", groups, parity)
+    return result
+
+
+def command_run(input_dir, out_dir, timeout):
+    out_dir = Path(out_dir)
+    report = {"status": "failed", "accelerator": None, "cache": None, "cache_note": None, "contrast_check": None, "parity": None,
+              "flagged": [], "images": [], "runtime_cleanup": "not_started", "rejected_inputs": []}
+
+    def on_signal(signum, frame):
+        raise Abort()
+    for s in (signal.SIGTERM, signal.SIGALRM):
+        signal.signal(s, on_signal)
+    try:
+        try:  # before any lock or GPU: results that cannot be written must not cost anything
+            out_dir.mkdir(parents=True, exist_ok=True)
+            tempfile.TemporaryFile(dir=out_dir).close()
+        except OSError as e:
+            raise JobError("output", "cannot write to --out: %s" % e)
+        if not os.path.isdir(input_dir):
+            raise JobError("input", "input is not a directory")
+        with tempfile.TemporaryDirectory(prefix="ukit-") as tmp:
+            work = Path(tmp)
+            names, report["rejected_inputs"] = intake(input_dir, work)
+            if not names:
+                report["status"] = "complete"
+            else:
+                import contrast  # noqa: F401  a missing numpy is reported here, not from the measuring thread
+                groups, parity, screens = layout(names)
+                measured, result, ticket = {}, None, None
+                measuring = threading.Thread(target=measure_contrast, args=(work, len(names), measured), daemon=True)
+                measuring.start()
+                state = state_dir()
+                try:
+                    ticket, ticket_path = take_ticket(state)
+                    with runner_lock(state):
+                        probe_queue(state, ticket_path.name)
+                        with contextlib.suppress(Exception):  # an unreachable API must not block the fallback
+                            sweep_intents(Colab, state)
+                        signal.alarm(timeout)
+                        try:
+                            result = inspect_images(work, names, groups, parity, state, ticket_path.name, timeout, report)
+                        finally:
+                            signal.alarm(0)
+                finally:
+                    if ticket is not None:
+                        ticket_path.unlink(missing_ok=True)
+                        os.close(ticket)
+                    measuring.join()
+                    merge(report, names, screens, result, measured)
+    except Abort:
+        report["error"] = {"code": "aborted", "message": "deadline or SIGTERM"}
+    except KeyboardInterrupt:
+        report["error"] = {"code": "aborted", "message": "interrupted"}
+    except ImportError as e:
+        report["error"] = {"code": type(e).__name__, "message": "%s; run: pip install -r requirements.txt" % e}
+    except Exception as e:
+        report["error"] = {"code": getattr(e, "code", type(e).__name__), "message": str(e)[:500]}
+    try:
+        write_report(out_dir, report)
+    except OSError as e:
+        report.setdefault("error", {"code": "output", "message": "cannot write the report: %s" % e})
+    if "error" in report:
+        print(json.dumps({"error": report["error"], "runtime_cleanup": report["runtime_cleanup"]}), file=sys.stderr)
+        return 1
+    print(json.dumps({"status": report["status"], "report": str(out_dir / "report.json"),
+                      "flagged": len(report["flagged"]), "accelerator": report["accelerator"]}))
+    return 0
+
+
+def command_sweep():
+    summary = {"runner_active": False, "swept_intents": 0, "confirmed_404": 0, "still_in_flight": 0, "cleaned_tickets": 0}
+    try:
+        state = state_dir()
+        with runner_lock(state, blocking=False) as held:
+            if not held:
+                summary["runner_active"] = True
+            else:
+                summary["cleaned_tickets"] = probe_queue(state)[1]
+                summary.update(sweep_intents(Colab, state))
+    except Exception as e:
+        summary["error"] = str(e)[:500]
+    print(json.dumps(summary))
+    return 1 if summary.get("error") or summary["still_in_flight"] else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("input_dir")
+    p.add_argument("--out", required=True)
+    p.add_argument("--timeout", type=int, default=3000, help="job deadline in seconds after the queue")
+    sub.add_parser("sweep")
+    args = parser.parse_args(argv)
+    if args.command == "sweep":
+        return command_sweep()
+    return command_run(args.input_dir, args.out, args.timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
