@@ -292,6 +292,13 @@ class CacheSteps(Base):
         tree.mkdir()
         base.mkdir()
         (tree / "old").write_text("old")
+        info = tree / "old-1.dist-info"
+
+        def old_package():
+            (info / "licenses").mkdir(parents=True)
+            (info / "METADATA").write_text("x")
+            (info / "licenses" / "LICENSE").write_text("x")
+        old_package()
         archive = Path(str(base) + "-cache.tar.zst")
 
         def step(name):
@@ -301,12 +308,14 @@ class CacheSteps(Base):
         with mock.patch.object(drive_cache, "roots", lambda b: [str(tree)]):
             step("snapshot")
             (tree / "old").unlink()
+            shutil.rmtree(info)
             (tree / "new").write_text("new")
             packed = step("pack")
             self.assertEqual((packed["sha256"], packed["size"]), (drive_cache.digest(archive), archive.stat().st_size))
             data = archive.read_bytes()
             (tree / "old").write_text("old")
             (tree / "new").unlink()
+            old_package()
             (base / "auth").mkdir()
             for sha, ok in (("0" * 64, False), (packed["sha256"], True)):
                 (base / "auth" / "pull.json").write_text(json.dumps({"token": "t", "id": "f", "sha256": sha}))
@@ -379,6 +388,25 @@ class SignIn(Base):
         self.assertEqual(summary["still_in_flight"], 0)
 
 
+    def test_network_failure_does_not_blame_the_sign_in(self):
+        os.environ["COLAB_TOKEN_PATH"] = token_file(self.dir / "token.json")
+
+        def unreachable(method, url, *args, **kw):
+            raise urllib.error.URLError("unreachable")
+
+        def busy(method, url, *args, **kw):
+            raise urllib.error.HTTPError(url, 503, "busy", {}, None)
+        for send, reason in ((unreachable, "URLError"), (busy, "HTTP 503"), (lambda *a, **kw: ({}, b"<html>"), "JSONDecodeError")):
+            with mock.patch.object(drive_cache, "http", send):
+                code, report = self.run_job()
+            message = report["error"]["message"]
+            self.assertEqual((code, report["error"]["code"], report["runtime_cleanup"]), (1, "auth", "not_started"))
+            self.assertNotIn("consent.py", message)
+            self.assertIn(reason, message)
+            self.assertIn("retry later", message)
+            self.assertEqual(self.intents(), [])
+
+
 class OutputErrors(Base):
     def test_out_is_a_file_and_state_dir_is_unusable(self):
         (self.dir / "file").write_text("x")
@@ -390,6 +418,39 @@ class OutputErrors(Base):
         with contextlib.redirect_stdout(out):
             self.assertEqual(runner.command_sweep(), 1)
         self.assertIn("error", json.loads(out.getvalue()))
+
+
+class BrokenCache(Base):
+    def test_failed_install_after_a_hit_drops_the_entry(self):
+        installs, forgotten = [], []
+
+        class Kernel:
+            def run(self, code, timeout=900):
+                if "'pip'" in code:
+                    installs.append("--force-reinstall" in code)
+                    if len(installs) == 1:
+                        raise runner.JobError("remote_step")
+                return ""
+
+        class Cache:
+            status, pulled, note = "hit", True, None
+
+            def __init__(self, *args):
+                pass
+
+            def restore(self):
+                pass
+
+            def forget(self):
+                forgotten.append(True)
+                self.status = "fallback_cold"
+
+            def push(self):
+                pass
+        session = mock.Mock(kernel=Kernel())
+        with mock.patch.object(drive_cache, "Cache", Cache):
+            status, _ = runner.cold_setup(session, {"sku": "G4"}, self.state)
+        self.assertEqual((status, installs, forgotten), ("fallback_cold", [False, True], [True]))
 
 
 class FakeCloud:
