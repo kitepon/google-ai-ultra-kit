@@ -27,7 +27,7 @@ flowchart LR
 
 | Step | From -> to | Payload | On failure |
 |---|---|---|---|
-| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed | symlinks, secret-like names, unreadable files listed in `rejected_inputs`; the early errors carry no contrast results |
+| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed | symlinks, secret-like names, unreadable files listed in `rejected_inputs`; the early errors carry no contrast results |
 | 2 | runner -> CPU | contrast measurement, in parallel | per-image error |
 | 3 | runner -> `STATE_DIR` | queue ticket, `runner.lock`, sweep of old intents | - |
 | 4 | runner -> Colab API | OAuth token first, then intent `fsync` and one `POST /v1beta/runtimes` per GPU type (`x-goog-user-project` to this host only) | no token: `auth` error or local fallback, no intent; refused: intent removed; unknown outcome: intent kept |
@@ -89,6 +89,19 @@ written. Unstarted intake is dropped, requests to a local model are abandoned (d
 before the next image (at most 1 s is waited for the one in progress); what was measured goes into the report. Deleting a
 rented runtime still comes first. Once the inspection result is on the host, a cancel only skips the cache save and the
 unmeasured images: exit 0, `partial` if images are unmeasured.
+
+## Measured on a real runtime
+
+Colab A100 80 GB, 19 screenshots per run, time from the passed runtime check until `vllm serve` is ready. A change had to
+gain at least 30 s on the median to be worth it.
+
+| Variant | Runs | Median | Outcome |
+|---|---|---|---|
+| no cache | 3 | 688 s | baseline |
+| download the weights while `pip` runs | 3 | 671 s | 18 s faster: not adopted (the download slows `pip` down) |
+| Drive package and compile cache, hit | 1 (plus 1 independent log) | 435 s; the log's install and load steps took 505 s against 697 s without the cache | kept as it is |
+
+The cache figure rests on one measured hit run and one independent cache-hit log: no GPU was free for more runs.
 
 ## Guards
 

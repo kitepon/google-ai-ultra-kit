@@ -29,11 +29,14 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
 - With `DRIVE_TOKEN_PATH` the installed packages and compile cache are kept in your Drive (`drive.file` scope: the kit sees
   only its own files; old generations are permanently deleted). It uses several GB of storage. The cache is saved after the
   results are back on your computer, inside what is left of `--timeout`; a slow or failed save only sets `cache_note`.
-- More than 200 images, or (without `LOCAL_VLM_BASE_URL`) a missing setting or unusable token file, returns at once with
-  no contrast results.
+- More than 200 images (counted as files whose image header can be read), or (without `LOCAL_VLM_BASE_URL`) a missing
+  setting or unusable token file, returns at once with no contrast results. Later failures keep the contrast measurements
+  already made.
 - Ctrl-C, SIGTERM and `--timeout` end the run and still write `report.json`; once is enough. If the model's results are
   already back, the run succeeds and only the unfinished cache save and contrast measurements are skipped.
 - `LOCAL_VLM_BASE_URL` (any OpenAI-compatible vision server, `LOCAL_VLM_MODEL`) is used when no Colab GPU is available.
+- `operation error 9` for a GPU type (`colab_outcomes` in `report.json`, also quoted by a `colab_unavailable` error) means
+  Colab has no free GPU of that type right now. Try again later, or set `LOCAL_VLM_BASE_URL`.
 - `report.json`: `status` (`complete`, `partial`, `failed`), `images`, `flagged`, `parity`, `contrast_check`,
   `rejected_inputs`, `runtime_cleanup` (`confirmed_404`, `handed_off`, `not_started`, `stop_unconfirmed`).
 - `cache`: `off` (no `DRIVE_TOKEN_PATH`), `stored` (saved on this run), `hit`
