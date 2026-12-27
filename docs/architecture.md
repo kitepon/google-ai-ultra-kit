@@ -27,14 +27,15 @@ flowchart LR
 
 | Step | From -> to | Payload | On failure |
 |---|---|---|---|
-| 1 | folder -> runner | PNG/JPEG/WebP; re-encoded to metadata-free `NNNN.png` | symlinks, secret-like names, unreadable files listed in `rejected_inputs` |
+| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed | symlinks, secret-like names, unreadable files listed in `rejected_inputs`; the early errors carry no contrast results |
 | 2 | runner -> CPU | contrast measurement, in parallel | per-image error |
 | 3 | runner -> `STATE_DIR` | queue ticket, `runner.lock`, sweep of old intents | - |
 | 4 | runner -> Colab API | OAuth token first, then intent `fsync` and one `POST /v1beta/runtimes` per GPU type (`x-goog-user-project` to this host only) | no token: `auth` error or local fallback, no intent; refused: intent removed; unknown outcome: intent kept |
 | 5 | runner -> VM | shape and VRAM check, watchdog | runtime deleted, next candidate |
-| 6 | runner <-> Drive, VM | cache restore with a short-lived token in `auth/` (removed and verified before screenshots), or upload through a one-file session URI | cold install (`cache="fallback_cold"`, reason in `cache_note`) |
-| 7 | runner -> VM | one `job.tar`, `vllm serve` on localhost, `remote_infer.py` (pass 1, pass 2 with crop and siblings, parity); the proxy token is fetched again after long steps | runtime deleted |
-| 8 | runner -> caller | `report.json`, `SHA256SUMS` | exit 1 and an error object |
+| 6 | runner <-> Drive, VM | cache restore with a short-lived token in `auth/` (removed and verified before screenshots) | cold install (`cache="fallback_cold"`, reason in `cache_note`) |
+| 7 | runner -> VM | one `job.tar`, `vllm serve` on localhost, `remote_infer.py` (pass 1, pass 2 with crop and siblings, parity; 8 senders, each preparing its own images); the proxy token is fetched again after long steps | runtime deleted |
+| 8 | runner -> Drive, VM | when the cache missed or was broken: save it, after the results are on the host, through a one-file upload session URI, inside what is left of the deadline | job stays successful, `cache_note`; cut off or `auth/` not confirmed gone: runtime deleted, not handed on |
+| 9 | runner -> caller | `report.json`, `SHA256SUMS` | exit 1 and an error object |
 
 No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host against that server.
 
@@ -43,7 +44,7 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 - decision-router: validate locally -> `POST /v1beta/decisions` -> probability; `>= high` yes, `<= low` no, between unsettled. Errors stay errors.
 - mcp-role-gate: client -> gate -> upstream. `readonly`: `tools/list` filtered, other `tools/call` answered `-32601` (notifications dropped), batches judged per element, bad or too deeply nested JSON `-32700`.
 - gcp-credit-guard: `gcloud billing budgets list` -> pass only for an account-wide (no project, service, label, subaccount or folder/organization filter) monthly fixed cap on gross cost within the credit, or a near-zero cap on net cost, that notifies someone.
-- decision-router over MCP: batches accepted; bad shapes answered `-32600`/`-32602`, notifications stay silent.
+- decision-router over MCP: batches accepted; bad shapes answered `-32600`/`-32602`, notifications stay silent. Lines with a `tools/call` run on 8 threads (a batch is one unit), so replies can come in any order; each is one whole line. An unexpected error is `-32603` for that `id`. End of input waits for all accepted calls; a client that stops reading drops the calls not started.
 
 ## Public interfaces
 
@@ -70,6 +71,9 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 | RACING | all refused or window over | FALLBACK if configured, else FAILED |
 | SETUP | cache broken | SETUP with a forced cold install; the cache entry is dropped |
 | SETUP, INFER | error, deadline, SIGINT, SIGTERM | RELEASING |
+| INFER | results read, cache save due | SAVING |
+| SAVING | saved or failed | as INFER done |
+| SAVING | deadline, SIGINT, SIGTERM | RELEASING (result kept, nothing more run on the VM) |
 | INFER | done, another ticket is waiting, runtime younger than 80 min | WARM (lease and VM deadline 180 s) |
 | INFER | done otherwise | RELEASING |
 | RELEASING | GET answers 404 | DONE |
@@ -77,6 +81,27 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 
 After a crash or restart everything needed is in `STATE_DIR`: the kernel releases the locks of a dead process, intents name
 every runtime that may exist, and the watchdog inside the VM stops it even if the host never returns.
+
+## Cancel
+
+Cancel is SIGINT, SIGTERM or the deadline. The first one is accepted and later ones are ignored until `report.json` is
+written. Unstarted intake is dropped, requests to a local model are abandoned (daemon threads), and contrast measuring stops
+before the next image (at most 1 s is waited for the one in progress); what was measured goes into the report. Deleting a
+rented runtime still comes first. Once the inspection result is on the host, a cancel only skips the cache save and the
+unmeasured images: exit 0, `partial` if images are unmeasured.
+
+## Measured on a real runtime
+
+Colab A100 80 GB, 19 screenshots per run, time from the passed runtime check until `vllm serve` is ready. A change had to
+gain at least 30 s on the median to be worth it.
+
+| Variant | Runs | Median | Outcome |
+|---|---|---|---|
+| no cache | 3 | 688 s | baseline |
+| download the weights while `pip` runs | 3 | 671 s | 18 s faster: not adopted (the download slows `pip` down) |
+| Drive package and compile cache, hit | 1 (plus 1 independent log) | 435 s; the log's install and load steps took 505 s against 697 s without the cache | kept as it is |
+
+The cache figure rests on one measured hit run and one independent cache-hit log: no GPU was free for more runs.
 
 ## Guards
 

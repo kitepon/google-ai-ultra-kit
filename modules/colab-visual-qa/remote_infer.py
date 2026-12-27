@@ -4,8 +4,8 @@ Used two ways: on the Colab VM next to "vllm serve" (python3 remote_infer.py <jo
 by colab_runner.py for the local fallback. Pass 1 reads each full screenshot; pass 2 (thinking) re-checks each candidate
 with a zoomed crop and sibling screenshots; the optional parity pass compares platforms and screen sizes.
 """
-import base64, io, json, sys, urllib.error, urllib.request
-from concurrent.futures import ThreadPoolExecutor
+import base64, io, json, sys, threading, urllib.error, urllib.request
+from functools import partial
 from pathlib import Path
 
 CATEGORIES = ["clipped_text", "overlap", "low_contrast", "raw_or_untranslated_key", "safe_area_collision", "missing_image"]
@@ -72,7 +72,8 @@ decoration and items that exist only because of an OS or store rule. Answer with
 
 
 def chat_client(base_url, model, api_key=None, timeout=900):
-    """-> ask(list of message lists, mode) -> one text per conversation, None where the request failed."""
+    """-> ask(list of message builders, mode) -> one text per builder, None where the request failed.
+    A sender calls its builder just before sending, so at most WORKERS prepared conversations exist at a time."""
     url = base_url.rstrip("/")
     url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
 
@@ -94,9 +95,37 @@ def chat_client(base_url, model, api_key=None, timeout=900):
                 e.close()
             return None
 
-    def ask(conversations, mode):
-        with ThreadPoolExecutor(WORKERS) as pool:
-            return list(pool.map(lambda m: one(m, mode), conversations))
+    def ask(builders, mode):
+        answers, failures = [None] * len(builders), []
+        todo, lock, stop = iter(enumerate(builders)), threading.Lock(), threading.Event()
+
+        def sender():
+            while not stop.is_set():
+                with lock:
+                    i, build = next(todo, (None, None))
+                if build is None:
+                    return
+                try:
+                    messages = build()
+                    if stop.is_set():
+                        return
+                    answers[i] = one(messages, mode)
+                except BaseException as e:  # raised by the caller's thread, never printed by this one
+                    failures.append(e)
+                    stop.set()
+
+        # daemon threads, not an executor: a cancelled run must not wait for requests in flight
+        senders = [threading.Thread(target=sender, daemon=True) for _ in range(min(WORKERS, len(builders)))]
+        try:
+            for thread in senders:
+                thread.start()
+            for thread in senders:
+                thread.join()
+        finally:
+            stop.set()
+        if failures:
+            raise failures[0]
+        return answers
     return ask
 
 
@@ -120,6 +149,8 @@ def png(im):
 def image_url(path, pixels):
     from PIL import Image
     with Image.open(path) as im:
+        if im.format == "PNG" and im.width * im.height <= pixels:
+            return data_url(Path(path).read_bytes())
         return png(fit(im, pixels))
 
 
@@ -164,6 +195,10 @@ def verify_messages(path, findings, others):
     return user(parts + [("text", VERIFY + json.dumps(candidates, ensure_ascii=False))])
 
 
+def image_messages(path, pixels, prompt):
+    return user([("image", image_url(path, pixels)), ("text", prompt)])
+
+
 def load_json(text):
     """The JSON of an answer that may carry reasoning or a code fence. Raises on anything else."""
     if text is None:
@@ -200,15 +235,15 @@ def attempt(parse, *args, **kw):
 def inspect(ask, paths, groups=None):
     """name -> {"findings": [...], "pass2": none|thinking|fallback|kept} or {"error": True}."""
     results, flagged = {}, []
-    texts = ask([user([("image", image_url(p, PASS1_PIXELS)), ("text", PROMPT)]) for p in paths], "pass1")
+    texts = ask([partial(image_messages, p, PASS1_PIXELS, PROMPT) for p in paths], "pass1")
     for p, text in zip(paths, texts):
         found = attempt(parse_findings, text, keep_bbox=True)
         results[p.name] = {"error": True} if found is None else {"findings": found, "pass2": "none"}
         if found:
             flagged.append(p)
     index = {p.name: i for i, p in enumerate(paths)}
-    pending = {p: verify_messages(p, results[p.name]["findings"], [paths[k] for k in siblings(index[p.name], groups)])
-               for p in flagged}
+    pending = {p: partial(verify_messages, p, results[p.name]["findings"],
+                          [paths[k] for k in siblings(index[p.name], groups)]) for p in flagged}
     for mode, how in (("think", "thinking"), ("fallback", "fallback")):
         for p, text in zip(list(pending), ask(list(pending.values()), mode) if pending else []):
             found = attempt(parse_findings, text)
@@ -268,7 +303,7 @@ def parity_pass(ask, paths, parity):
     one, two = plan(parity)
     cells = cells_of(parity)
     findings, errors = [], 0
-    for c, text in zip(one, ask([compare_messages(paths, c) for c in one], "parity") if one else []):
+    for c, text in zip(one, ask([partial(compare_messages, paths, c) for c in one], "parity") if one else []):
         found = attempt(parse_findings, text, PARITY_CATEGORIES)
         if found is None:
             errors += 1
@@ -281,12 +316,13 @@ def parity_pass(ask, paths, parity):
 
     wanted = sorted({i for c in two for cls in c["classes"] for i in images_of(c["screen"], cls)})
     inventory = {}
-    asked = [user([("image", image_url(paths[i], PASS1_PIXELS)), ("text", INVENTORY)]) for i in wanted]
+    asked = [partial(image_messages, paths[i], PASS1_PIXELS, INVENTORY) for i in wanted]
     for i, text in zip(wanted, ask(asked, "inventory") if asked else []):
         try:
             inventory[i] = [str(v).strip()[:60] for v in load_json(text)["items"] if str(v).strip()]
         except (ValueError, KeyError, TypeError):
             pass
+    questions = []
     for c in two:
         a, b = (images_of(c["screen"], cls) for cls in c["classes"])
         if not all(i in inventory for i in a + b):
@@ -294,7 +330,9 @@ def parity_pass(ask, paths, parity):
             continue
         mine = list(dict.fromkeys(item for i in a for item in inventory[i]))[:60]
         other = list(dict.fromkeys(item for i in b for item in inventory[i]))[:150]
-        text = ask([user([("text", DIFF + "\nA:\n" + numbered(mine) + "\nB:\n" + numbered(other))])], "missing")[0]
+        questions.append((c, a, b, mine, DIFF + "\nA:\n" + numbered(mine) + "\nB:\n" + numbered(other)))
+    asked = [partial(user, [("text", q[-1])]) for q in questions]
+    for (c, a, b, mine, _), text in zip(questions, ask(asked, "missing") if asked else []):
         try:
             missing = sorted({i for i in load_json(text)["missing"] if type(i) is int and 0 <= i < len(mine)})
         except (ValueError, KeyError, TypeError):

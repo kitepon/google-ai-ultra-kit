@@ -139,6 +139,7 @@ class Intake(Base):
         (source / "broken.png").write_text("not an image")
         os.symlink("/etc/hostname", source / "link.png")
         work = self.dir / "work"
+        os.environ["LOCAL_VLM_BASE_URL"] = "http://localhost:9/v1"  # no Colab settings needed
         names, rejected = runner.intake(source, work)
         self.assertEqual(names, ["home/android-phone/base.png", "home/ios-phone/base.png"])
         self.assertEqual({r["file"] for r in rejected}, {"my-secret/a.png", "broken.png", "link.png"})
@@ -161,7 +162,7 @@ class Intake(Base):
         finding = {"category": "overlap", "severity": "high", "where": "top", "detail": "d"}
 
         def client(base, model):
-            return lambda conversations, mode: [json.dumps({"findings": [finding]}) for _ in conversations]
+            return lambda builders, mode: [json.dumps({"findings": [finding]}) for build in builders if build()]
         with mock.patch.object(remote_infer, "chat_client", client), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.command_run(source, self.dir / "out", 60), 0)
         report = json.loads((self.dir / "out" / "report.json").read_text())
@@ -197,6 +198,7 @@ class MissingDependencies(Base):
     def test_run_says_how_to_install(self):
         (self.dir / "in").mkdir()
         Image.new("RGB", (20, 20)).save(self.dir / "in" / "a.png")
+        os.environ["LOCAL_VLM_BASE_URL"] = "http://localhost:9/v1"  # else the missing settings are reported first
         for name in ("numpy", "PIL"):
             done = self.cli((name,), "run", str(self.dir / "in"), "--out", str(self.dir / name))
             self.assertEqual(done.returncode, 1)
@@ -374,7 +376,7 @@ class SignIn(Base):
         os.environ.update(COLAB_TOKEN_PATH=str(self.dir / "no-such-file"), LOCAL_VLM_BASE_URL="http://localhost:9/v1")
 
         def client(base, model):
-            return lambda conversations, mode: [json.dumps({"findings": []}) for _ in conversations]
+            return lambda builders, mode: [json.dumps({"findings": []}) for build in builders if build()]
         with mock.patch.object(remote_infer, "chat_client", client):
             code, report = self.run_job()
         self.assertEqual((code, report["accelerator"], report["runtime_cleanup"]),
@@ -445,11 +447,9 @@ class BrokenCache(Base):
                 forgotten.append(True)
                 self.status = "fallback_cold"
 
-            def push(self):
-                pass
         session = mock.Mock(kernel=Kernel())
         with mock.patch.object(drive_cache, "Cache", Cache):
-            status, _ = runner.cold_setup(session, {"sku": "G4"}, self.state)
+            status = runner.cold_setup(session, {"sku": "G4"}, self.state, {}).status
         self.assertEqual((status, installs, forgotten), ("fallback_cold", [False, True], [True]))
 
 

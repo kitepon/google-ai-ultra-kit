@@ -9,10 +9,12 @@
 Env: GEMINI_API_KEY, DECISION_MODEL (gemini-decision-2 | gemini-decision-1), DECISION_LOW_THRESHOLD,
 DECISION_HIGH_THRESHOLD, DECISION_TIMEOUT_MS. "-" as --input reads stdin.
 """
-import argparse, json, os, sys, time, urllib.error, urllib.request
+import argparse, json, os, sys, threading, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 TYPES = ("noul", "choice", "score")
+WORKERS = 8  # parallel tool calls of the MCP server
 
 
 class DecisionError(Exception):
@@ -163,13 +165,25 @@ def _error(ident, code, message):
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}}
 
 
-def handle(message):
-    """One JSON-RPC message or batch -> reply, list of replies, or None."""
+def handle(message, stop=None):
+    """One JSON-RPC message or batch -> reply, list of replies, or None. A set stop drops what has not started."""
     if not isinstance(message, list):
-        return _handle_one(message)
+        return _guarded(message)
     if not message:
         return _error(None, -32600, "invalid request")
-    return [r for r in map(_handle_one, message) if r] or None
+    replies = []
+    for element in message:
+        if stop is not None and stop.is_set():
+            break
+        replies.append(_guarded(element))
+    return [r for r in replies if r] or None
+
+
+def _guarded(message):
+    try:
+        return _handle_one(message)
+    except Exception as e:  # one failing element must not cost the others their replies
+        return _error(message.get("id"), -32603, "internal error: %s" % type(e).__name__)
 
 
 def _handle_one(message):
@@ -211,17 +225,52 @@ def _handle_one(message):
     return reply
 
 
+def _calls_a_tool(message):
+    return any(isinstance(m, dict) and m.get("method") == "tools/call"
+               for m in (message if isinstance(message, list) else [message]))
+
+
 def serve(stdin, stdout):
-    for line in stdin:
-        if not line.strip():
-            continue
-        try:
-            reply = handle(json.loads(line))
-        except (ValueError, RecursionError):
-            reply = _error(None, -32700, "parse error")
-        if reply:
-            stdout.write(json.dumps(reply) + "\n")
-            stdout.flush()
+    """Answers until stdin ends; tool calls run in parallel. -> False when the client stopped reading."""
+    lock, gone = threading.Lock(), threading.Event()
+
+    def send(reply):
+        if not reply:
+            return
+        with lock:
+            if gone.is_set():
+                return
+            try:
+                stdout.write(json.dumps(reply) + "\n")
+                stdout.flush()
+            except (OSError, ValueError):
+                gone.set()
+
+    def work(message):
+        send(handle(message, gone) if not gone.is_set() else None)
+
+    pool = ThreadPoolExecutor(WORKERS)
+    try:
+        for line in stdin:
+            if gone.is_set():
+                break
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except (ValueError, RecursionError):
+                send(_error(None, -32700, "parse error"))
+                continue
+            if _calls_a_tool(message):
+                pool.submit(work, message)
+            else:
+                work(message)
+        pool.shutdown()  # end of input: answer everything accepted
+    except BaseException:
+        gone.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    return not gone.is_set()
 
 
 def main(argv=None):
@@ -245,7 +294,8 @@ def main(argv=None):
     sub.add_parser("mcp")
     args = parser.parse_args(argv)
     if args.command == "mcp":
-        serve(sys.stdin, sys.stdout)
+        if not serve(sys.stdin, sys.stdout):  # keep the flush at exit from printing a broken pipe
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
     try:
         text = sys.stdin.read() if args.input == "-" else args.input
