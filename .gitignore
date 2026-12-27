@@ -2,6 +2,8 @@ __pycache__/
 *.token.json
 *-token.json
 client_secret*.json
+client.json
+.env
 out/
 .venv/
 venv/

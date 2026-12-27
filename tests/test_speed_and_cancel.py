@@ -337,6 +337,27 @@ class CancelRelease(Job):
         code, report, _ = self.run_job(cloud)
         self.assert_aborted(cloud, [], code, report)
 
+    def test_sigint_while_the_winner_is_deleted_after_the_result_is_held(self):
+        class Cloud(SlowCloud):
+            sent = False
+
+            def colab(self, method, path, query, data, url):
+                if method == "DELETE" and not self.sent and any("remote_infer.py', " in c for c in self.codes):
+                    self.sent = True
+                    os.kill(os.getpid(), signal.SIGINT)
+                    time.sleep(0.2)
+                return super().colab(method, path, query, data, url)
+        cloud = Cloud()
+
+        def measure(im):
+            time.sleep(0.6)
+            return [], 0, 0
+        with mock.patch.object(contrast, "measure", measure):
+            code, report, _ = self.run_job(cloud, count=4)
+        self.assertTrue(cloud.sent)
+        self.assertEqual((code, report["status"], report["runtime_cleanup"]), (0, "partial", "confirmed_404"))
+        self.assertNotIn("error", report)
+
     def test_a_second_signal_before_the_report_is_written_is_ignored(self):
         write = runner.write_report
 

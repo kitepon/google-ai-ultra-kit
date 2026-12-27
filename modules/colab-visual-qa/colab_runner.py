@@ -9,7 +9,7 @@ LOCAL_VLM_MODEL (optional fallback), STATE_DIR (~/.cache/ultra-kit/colab-qa), VL
 RACE_WINDOW_SECONDS (180), HANDOFF_GRACE_SECONDS (180).
 """
 import argparse, base64, contextlib, errno, fcntl, fnmatch, hashlib, http.client, json, os, re, signal, sys, tarfile
-import tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import stat, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid, warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -26,6 +26,9 @@ POLL, DRAIN_WINDOW, ORPHAN_AGE = 3, 300, 600
 WARM_MAX_AGE, VM_LIFETIME, WATCHDOG_MARGIN = 4800, 7800, 600
 MAX_IMAGES, PART = 200, 8 << 20
 INTAKE_WORKERS = 8
+PIXEL_LIMIT = 178_956_970  # per image (Pillow refuses more when it opens one) and for all images decoded at once
+TOO_LARGE = "too large (over 178 megapixels); split the capture"
+FORMATS = ("PNG", "JPEG", "WEBP")
 CANCELS = (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)
 BASE = "/content/ukit"
 EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
@@ -80,6 +83,21 @@ class ApiError(Exception):
     def __init__(self, status):
         super().__init__("Colab API HTTP %s" % status)
         self.status = status
+
+
+def why(error):
+    """An exception as far as the kit may repeat it: other texts can quote a URL with a token, or a whole response."""
+    ours = isinstance(error, (JobError, ApiError, remote_infer.NoAnswer))
+    if not ours and isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+        error = error.reason
+    if ours or (isinstance(error, OSError) and error.errno is not None):
+        return str(error)[:500]
+    return drive_cache.why(error)  # an HTTP status, else the type name
+
+
+def error_name(name):
+    """The exception name a kernel reports is text from the VM."""
+    return name if isinstance(name, str) and name.isidentifier() and len(name) <= 80 else "Error"
 
 
 def env(name, default=None):
@@ -171,6 +189,8 @@ class Colab:
         except urllib.error.HTTPError as e:
             e.close()
             raise ApiError(e.code)
+        except http.client.HTTPException:  # as an OSError, so that delete() tries again and cleanup finishes
+            raise ConnectionResetError(errno.ECONNRESET, "Colab API answer cut short") from None
         return json.loads(data) if data else {}
 
     def create(self, intent):
@@ -302,13 +322,13 @@ class Kernel:
             if kind == "stream" and content.get("name") == "stdout":
                 out.append(content.get("text", ""))
             elif kind == "error":
-                failed = content.get("ename", "Error")
+                failed = error_name(content.get("ename"))
             elif kind == "status" and content.get("execution_state") == "idle":
                 idle = True
             elif kind == "execute_reply":
                 replied = True
                 if content.get("status") != "ok":
-                    failed = failed or content.get("ename", "Error")
+                    failed = failed or error_name(content.get("ename"))
         if failed:
             raise JobError("remote_step", "remote step failed: " + failed)
         return "".join(out)
@@ -403,7 +423,7 @@ class Race:
                 try:
                     session = verify(intent)
                 except Exception as e:  # including websocket errors: try the next runtime
-                    self.outcomes[intent["sku"]] = "rejected: %s" % e
+                    self.outcomes[intent["sku"]] = "rejected: %s" % why(e)
                     release(self.colab, self.state, intent)
                     continue
                 self.drain(ready)
@@ -538,22 +558,67 @@ def runner_lock(state, blocking=True):
 
 # ---- intake ----
 
+class NotRegular(Exception):
+    pass
+
+
 @contextlib.contextmanager
 def open_image(path):
-    """An image opened without following a symlink, also one swapped in after selection."""
+    """A regular PNG, JPEG or WebP file, opened without following a symlink, also one swapped in after selection.
+    Only the header is read until the caller asks for pixels."""
     from PIL import Image
-    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f, Image.open(f) as im:
-        yield im
+    # O_NONBLOCK: opening a FIFO would wait for a writer
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise NotRegular()
+        with Image.open(f, formats=FORMATS) as im:
+            yield im
 
 
 def refusal(error):
+    from PIL import Image
+    if isinstance(error, NotRegular):
+        return "not a regular file"
+    if isinstance(error, Image.DecompressionBombError):
+        return TOO_LARGE
     return "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else "unreadable image"
+
+
+class Budget:
+    """Pixels held by the images being decoded. An image that does not fit waits for the others."""
+
+    def __init__(self, total):
+        self.total, self.free, self.closed = total, total, False
+        self.changed = threading.Condition()
+
+    @contextlib.contextmanager
+    def share(self, pixels):
+        """Yields False when the run was cancelled while waiting."""
+        pixels = min(pixels, self.total)  # one image alone always gets its turn
+        with self.changed:
+            self.changed.wait_for(lambda: self.closed or pixels <= self.free)
+            granted = not self.closed
+            if granted:
+                self.free -= pixels
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self.changed:
+                    self.free += pixels
+                    self.changed.notify_all()
+
+    def close(self):
+        with self.changed:
+            self.closed = True
+            self.changed.notify_all()
 
 
 def intake(input_dir, work):
     """Copies the screenshots as metadata-free work/img/NNNN.png. -> (relative names, rejected).
     The cheap checks (image count, settings) come before any pixel is decoded."""
-    from PIL import Image  # noqa: F401  a missing Pillow is reported, not taken for unreadable images
+    from PIL import Image  # a missing Pillow is reported, not taken for unreadable images
+    warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)  # the limit is PIXEL_LIMIT
     root, entries, readable = Path(input_dir), [], 0  # entries: (name, path to decode, why rejected), walk order
     (work / "img").mkdir(parents=True)
     (work / "staging").mkdir(mode=0o700)
@@ -581,15 +646,21 @@ def intake(input_dir, work):
     if readable and not env("LOCAL_VLM_BASE_URL"):  # nothing to fall back on: fail before the work, not after it
         Colab().check_token()
 
+    budget = Budget(PIXEL_LIMIT)
+
     def clean(entry):
         index, (_, path, reason) = entry
         if path is None:
             return reason
         try:
-            with open_image(path) as im:
+            with open_image(path) as im, budget.share(im.width * im.height) as granted:
+                if not granted:
+                    return "cancelled"  # never reported: the run is ending
                 copy = im.convert("RGB")
-            copy.info.clear()
-            copy.save(work / "staging" / ("%d.png" % index))
+                im.close()  # the decoded original, before the copy is encoded
+                copy.info.clear()
+                copy.save(work / "staging" / ("%d.png" % index))
+                del copy  # before the share is given back
         except Exception as e:
             return refusal(e)
 
@@ -597,6 +668,7 @@ def intake(input_dir, work):
     try:
         reasons = list(pool.map(clean, enumerate(entries)))
     finally:  # on a cancel: drop what has not started, wait for the images in progress
+        budget.close()  # cancel_futures does not reach workers that already wait
         pool.shutdown(cancel_futures=True)
     names, rejected = [], []
     for index, ((rel, _, _), reason) in enumerate(zip(entries, reasons)):
@@ -698,7 +770,9 @@ def verify_runtime(colab, intent, timeout):
     try:
         lines = session.kernel.run("import subprocess\nprint(subprocess.check_output(['nvidia-smi', "
                                    "'--query-gpu=memory.total', '--format=csv,noheader,nounits'], text=True))", 90).split()
-        if not lines or not all(x.isdigit() for x in lines) or min(map(int, lines)) < MIN_VRAM_MIB:
+        if not lines or not all(x.isascii() and x.isdigit() for x in lines):
+            raise JobError("gpu_shape", "VRAM unreadable")
+        if min(map(int, lines)) < MIN_VRAM_MIB:
             raise JobError("gpu_shape", "VRAM %s MiB" % lines)
         session.kernel.run(WATCHDOG % {"base": BASE, "seconds": timeout + WATCHDOG_MARGIN, "lifetime": VM_LIFETIME}, 60)
     except BaseException:
@@ -836,6 +910,10 @@ def adopt(colab, state, race):
 
 def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report, cancel):
     """-> remote_infer result, or None when no runtime could be had. Sets report accelerator/cache/cleanup."""
+    try:
+        window = int(env("RACE_WINDOW_SECONDS", 180))
+    except ValueError:
+        raise JobError("config", "RACE_WINDOW_SECONDS must be a whole number") from None
     colab = Colab()
     import websocket  # noqa: F401  fail before a runtime is rented, not after
     colab.authenticate()  # before a warm lease is touched or an intent written
@@ -848,7 +926,7 @@ def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report
             report["cache"] = "warm"
             set_deadline(session.kernel, timeout + WATCHDOG_MARGIN)
         else:
-            won = race.winner(int(env("RACE_WINDOW_SECONDS", 180)), lambda i: verify_runtime(colab, i, timeout))
+            won = race.winner(window, lambda i: verify_runtime(colab, i, timeout))
             if not won:
                 report["colab_outcomes"] = race.outcomes
                 return None
@@ -861,6 +939,8 @@ def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report
                            "check=True)" % (BASE + "/remote_infer.py", BASE + "/job", model_name()), timeout)
         session.refresh_proxy()
         result = session.proxy.read_json(BASE + "/job/results.json")
+        if not isinstance(result, dict):
+            result = {}  # a result all the same: every image is an error, and no second run elsewhere
         cancel.held = True
         if cache:
             reusable = save_cache(cache, cancel, report)
@@ -915,11 +995,89 @@ def measure_contrast(work, count, out, stop):
             out[i] = None
 
 
-def merge(report, names, screens, result, measured):
+# The model ran on another machine: only what the host expects is copied into the report.
+PASS2 = ("none", "thinking", "fallback", "kept")
+PLACE = {1: ("axis", "screen", "cls", "platforms", "images"), 2: ("axis", "screen", "classes", "images")}
+
+
+def checked_finding(finding, categories, severities):
+    """category, severity, where and detail of a finding, within the limits. Raises on anything else."""
+    text = {k: finding[k] for k in ("category", "severity", "where", "detail")}
+    if text["category"] not in categories or text["severity"] not in severities:
+        raise ValueError("finding")
+    for key, limit in (("where", remote_infer.WHERE_LIMIT), ("detail", remote_infer.DETAIL_LIMIT)):
+        if not isinstance(text[key], str) or len(text[key]) > limit:
+            raise ValueError(key)
+        text[key].encode()  # a lone surrogate
+    return text
+
+
+def checked_image(model):
+    error = {"error": True}
+    if not isinstance(model, dict) or set(model) != {"findings", "pass2"} or model["pass2"] not in PASS2:
+        return error
+    findings = model["findings"]
+    if not isinstance(findings, list) or len(findings) > remote_infer.MAX_FINDINGS \
+            or not all(isinstance(f, dict) and len(f) == 4 for f in findings):
+        return error
+    try:
+        return {"findings": [checked_finding(f, remote_infer.CATEGORIES, remote_infer.SEVERITIES) for f in findings],
+                "pass2": model["pass2"]}
+    except (KeyError, ValueError):
+        return error
+
+
+def places(plan):
+    """The places the findings of the host's own comparisons can have."""
+    one, two = remote_infer.plan(plan)
+    cells = remote_infer.cells_of(plan)
+    for c in one:
+        yield {"axis": 1, "screen": c["screen"], "cls": c["cls"], "platforms": c["platforms"], "images": c["images"]}
+    for c in two:
+        yield {"axis": 2, "screen": c["screen"], "classes": c["classes"],
+               "images": [remote_infer.images_of(cells, c["screen"], cls)[0] for cls in c["classes"]]}
+
+
+def checked_parity(parity, plan):
+    """The VM's parity, rebuilt around the comparisons of the host's plan."""
+    if not any(plan):
+        return None
+    comparisons = sum(map(len, remote_infer.plan(plan)))
+    if not comparisons:
+        return {"comparisons": 0, "errors": 0, "findings": []}
+    if not (isinstance(parity, dict) and isinstance(parity.get("findings"), list)
+            and type(parity.get("errors")) is int and 0 <= parity["errors"] <= comparisons):
+        return {"comparisons": comparisons, "errors": comparisons, "findings": []}
+    # the JSON text of a place is its identity: 0.0 and true are not 0 and 1
+    expected, room = {}, {}
+    for place in places(plan):
+        key = json.dumps(place, sort_keys=True)
+        expected[key], room[key] = place, room.get(key, 0) + remote_infer.MAX_FINDINGS
+    findings, errors = [], parity["errors"]
+    for f in parity["findings"]:
+        try:
+            names = PLACE[f["axis"]]
+            if set(f) != {*names, "category", "severity", "where", "detail"}:
+                raise ValueError("keys")
+            key = json.dumps({k: f[k] for k in names}, sort_keys=True)
+            categories, severities = (remote_infer.PARITY_CATEGORIES, remote_infer.SEVERITIES) if f["axis"] == 1 \
+                else (["feature_missing"], ["high"])
+            text = checked_finding(f, categories, severities)
+            if not room[key]:
+                raise ValueError("too many")
+            room[key] -= 1
+            findings.append({**expected[key], **text})
+        except (KeyError, TypeError, ValueError, RecursionError):
+            errors += 1
+    return {"comparisons": comparisons, "errors": errors, "findings": findings}
+
+
+def merge(report, names, screens, plan, result, measured):
     import contrast
     images, flagged = [], []
+    answered = (result or {}).get("images")
     for i, name in enumerate(names):
-        model = (result or {}).get("images", {}).get("%04d.png" % i, {"error": True})
+        model = checked_image(answered.get("%04d.png" % i) if isinstance(answered, dict) else None)
         pixels = measured.get(i)
         findings = list(model.get("findings", [])) + (pixels[0] if pixels else [])
         status = "error" if model.get("error") or pixels is None else "ok"
@@ -931,19 +1089,19 @@ def merge(report, names, screens, result, measured):
     report["contrast_check"] = {"method": contrast.METHOD, "images_measured": len(good),
                                 "errors": len(names) - len(good), "text_boxes": sum(m[1] for m in good),
                                 "skipped_narrow": sum(m[2] for m in good)}
-    parity = (result or {}).get("parity")
+    parity = None if result is None else checked_parity(result.get("parity"), plan)
     if parity:
         for f in parity["findings"]:
             f["screen"] = screens[f["screen"]]
             f["images"] = [names[i] for i in f["images"]]
     report["parity"] = parity
-    if result:
+    if result is not None:
         ok = all(i["status"] == "ok" for i in images) and not (parity and parity["errors"])
         report["status"] = "complete" if ok else "partial"
 
 
 def write_report(out_dir, report):
-    data = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode()
+    data = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")  # a lone surrogate
     tmp = out_dir / "report.json.tmp"
     tmp.write_bytes(data)
     os.replace(tmp, out_dir / "report.json")
@@ -952,16 +1110,15 @@ def write_report(out_dir, report):
 
 def inspect_images(work, names, groups, parity, state, own_ticket, timeout, report, cancel):
     fallback = env("LOCAL_VLM_BASE_URL")
-    result, failure = None, None
+    result = None
     try:
         result = run_on_colab(work, len(names), groups, parity, state, own_ticket, timeout, report, cancel)
-    except (JobError, ApiError, OSError, ValueError, KeyError, ImportError) as e:
+    except (JobError, ApiError, OSError, ValueError, KeyError, ImportError):
         if report["accelerator"] or not fallback:
             raise
-        failure = e
     if result is None:
         if not fallback:
-            raise JobError("colab_unavailable", "no Colab runtime: %s" % (failure or report.get("colab_outcomes")))
+            raise JobError("colab_unavailable", "no Colab runtime: %s" % report.get("colab_outcomes"))
         report["accelerator"] = "local-openai-compat"
         ask = remote_infer.chat_client(fallback, env("LOCAL_VLM_MODEL", model_name()))
         result = remote_infer.run(ask, work / "img", groups, parity)
@@ -1025,7 +1182,7 @@ def run_job(input_dir, out_dir, timeout, cancel):
                     while measuring.is_alive() and not cancel.stop.is_set():
                         measuring.join(0.1)
                     measuring.join(1)  # the image in progress
-                    merge(report, names, screens, result, dict(measured))
+                    merge(report, names, screens, parity, result, dict(measured))
     except Abort:
         report["error"] = {"code": "aborted", "message": "deadline or SIGTERM"}
     except KeyboardInterrupt:
@@ -1033,7 +1190,7 @@ def run_job(input_dir, out_dir, timeout, cancel):
     except ImportError as e:
         report["error"] = {"code": type(e).__name__, "message": "%s; run: pip install -r requirements.txt" % e}
     except Exception as e:
-        report["error"] = {"code": getattr(e, "code", type(e).__name__), "message": str(e)[:500]}
+        report["error"] = {"code": e.code if isinstance(e, JobError) else type(e).__name__, "message": why(e)}
     try:
         write_report(out_dir, report)
     except OSError as e:
@@ -1057,7 +1214,7 @@ def command_sweep():
                 summary["cleaned_tickets"] = probe_queue(state)[1]
                 summary.update(sweep_intents(Colab, state))
     except Exception as e:
-        summary["error"] = str(e)[:500]
+        summary["error"] = why(e)
     print(json.dumps(summary))
     return 1 if summary.get("error") or summary["still_in_flight"] else 0
 

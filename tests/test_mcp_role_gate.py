@@ -1,6 +1,7 @@
-import json, os, subprocess, sys, tempfile, unittest
+import io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 import helpers
+import mcp_role_gate
 
 GATE = str(helpers.ROOT / "modules" / "mcp-role-gate" / "mcp_role_gate.py")
 UPSTREAM = r'''
@@ -31,6 +32,34 @@ def call(name, ident=None):
 def run(lines, role="readonly", allow="read"):
     return subprocess.run([sys.executable, GATE, "--", sys.executable, "-c", UPSTREAM], input=lines, capture_output=True,
                           text=True, timeout=30, env={**os.environ, "MCP_ROLE": role, "MCP_ALLOW_TOOLS": allow})
+
+
+class Filter(unittest.TestCase):
+    def shown(self, requests, answers):
+        """The tool names in what the client gets for these upstream answers."""
+        out = io.BytesIO()
+        gate = mcp_role_gate.Gate("readonly", {"read"}, io.BytesIO(), out)
+        for request in requests:
+            gate.from_client(json.dumps(request))
+        for answer in answers:
+            gate.from_child(json.dumps(answer))
+        return [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+
+    def answer(self, ident, tools):
+        return {"jsonrpc": "2.0", "id": ident, "result": {"tools": tools, "nextCursor": "c"}}
+
+    def test_the_filter_does_not_depend_on_ids(self):
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        both = [{"name": "read"}, {"name": "write"}]
+        only = {"tools": [{"name": "read"}], "nextCursor": "c"}
+        self.assertEqual(self.shown([ask], [self.answer(1, both)]), [only])
+        self.assertEqual(self.shown([ask, ask], [self.answer(1, both)] * 2), [only, only])
+        self.assertEqual(self.shown([{**ask, "id": 1.0}], [self.answer(1, both)]), [only])
+
+    def test_a_name_that_is_not_a_string_is_dropped(self):
+        odd = [{"name": ["read"]}, {"name": {}}, "read", {"name": "read"}]
+        self.assertEqual([r["tools"] for r in self.shown([], [self.answer(1, odd), self.answer(2, "read")])],
+                         [[{"name": "read"}], []])
 
 
 class Gate(unittest.TestCase):

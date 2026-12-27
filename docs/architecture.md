@@ -27,7 +27,7 @@ flowchart LR
 
 | Step | From -> to | Payload | On failure |
 |---|---|---|---|
-| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed | symlinks, secret-like names, unreadable files listed in `rejected_inputs`; the early errors carry no contrast results |
+| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed; only regular PNG, JPEG and WebP files of at most 178,956,970 pixels (read from the header), and the images being decoded together hold at most that many | symlinks, secret-like names, unreadable, non-regular and too large files listed in `rejected_inputs`; the early errors carry no contrast results |
 | 2 | runner -> CPU | contrast measurement, in parallel | per-image error |
 | 3 | runner -> `STATE_DIR` | queue ticket, `runner.lock`, sweep of old intents | - |
 | 4 | runner -> Colab API | OAuth token first, then intent `fsync` and one `POST /v1beta/runtimes` per GPU type (`x-goog-user-project` to this host only) | no token: `auth` error or local fallback, no intent; refused: intent removed; unknown outcome: intent kept |
@@ -39,10 +39,22 @@ flowchart LR
 
 No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host against that server.
 
+## What is not trusted
+
+| From | Accepted | Anything else |
+|---|---|---|
+| browser -> `consent.py` | `GET /` with this run's `state` and a code or an error; it ends the wait once the page is written | 404, the wait goes on until the redirect or `--timeout`; one thread per connection |
+| VM or local model -> `images` | `{"error": true}`, or `findings` (at most 8, known category and severity, `where` 200 and `detail` 300 characters) with a known `pass2` | that image is `status: "error"`, none of the text is copied; names the host did not send are ignored |
+| VM or local model -> `parity` | findings of the comparisons in the host's own plan, same limits; their place is copied from the plan | finding dropped, `errors` + 1; a malformed object: no findings, every comparison an error |
+| VM -> cache answers | a reason of at most 200 characters; `sha256` and `size` for the manifest | cut, or `failed` |
+| exceptions -> report, sweep summary, stderr | the kit's own messages, an HTTP status, a system error with its errno and local file name | the type name only: other texts can quote a URL with a token |
+
+`report.json` is written even for a string that is not valid Unicode (it appears as a JSON escape).
+
 ## Other flows
 
 - decision-router: validate locally -> `POST /v1beta/decisions` -> probability; `>= high` yes, `<= low` no, between unsettled. Errors stay errors.
-- mcp-role-gate: client -> gate -> upstream. `readonly`: `tools/list` filtered, other `tools/call` answered `-32601` (notifications dropped), batches judged per element, bad or too deeply nested JSON `-32700`.
+- mcp-role-gate: client -> gate -> upstream. `readonly`: every answer whose `result` has `tools` is filtered, whatever its `id`, other `tools/call` answered `-32601` (notifications dropped), batches judged per element, bad or too deeply nested JSON `-32700`.
 - gcp-credit-guard: `gcloud billing budgets list` -> pass only for an account-wide (no project, service, label, subaccount or folder/organization filter) monthly fixed cap on gross cost within the credit, or a near-zero cap on net cost, that notifies someone.
 - decision-router over MCP: batches accepted; bad shapes answered `-32600`/`-32602`, notifications stay silent. Lines with a `tools/call` run on 8 threads (a batch is one unit), so replies can come in any order; each is one whole line. An unexpected error is `-32603` for that `id`. End of input waits for all accepted calls; a client that stops reading drops the calls not started.
 
@@ -54,7 +66,7 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 | `colab_runner.py sweep` | 0 / 1 / 2 (usage) | `runner_active`, `swept_intents`, `confirmed_404`, `still_in_flight`, `cleaned_tickets` | same |
 | `consent.py --scope colab\|drive --client-secret <json> --out <file>` | 0 / 1 / 2 (usage) / 130 (cancelled) | token file, `0600` | local file |
 | `decision_router.py yes-no\|route\|batch\|mcp` | 0 / 1 / 2 | JSON | none |
-| `mcp_role_gate.py [-h\|--help] -- <cmd>` | child's; 0 help; 2 bad setup; 127/126 cannot start | filtered JSON-RPC, or usage | pending `tools/list` ids |
+| `mcp_role_gate.py [-h\|--help] -- <cmd>` | child's; 0 help; 2 bad setup; 127/126 cannot start | filtered JSON-RPC, or usage | none |
 | `check_credit_budget.py --billing-account <id> --tier pro\|5x\|20x` | 0 / 1 / 2 (usage) | JSON with `create_command` | none |
 
 ## Runner states
@@ -83,7 +95,8 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 | RELEASING | not confirmed | ORPHAN: intent kept, `stop_unconfirmed`; the VM watchdog and the next `sweep`/`run` remove it |
 
 After a crash or restart everything needed is in `STATE_DIR`: the kernel releases the locks of a dead process, intents name
-every runtime that may exist, and the watchdog inside the VM stops it even if the host never returns.
+every runtime that may exist. The watchdog inside the VM exists only once a runtime has passed its check; before that the
+intent on disk is the only record, and the next `run` or `sweep` removes the runtime.
 
 ## Cancel
 
