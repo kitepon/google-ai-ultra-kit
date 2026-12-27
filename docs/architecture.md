@@ -67,8 +67,11 @@ No colab runtime at all and `LOCAL_VLM_BASE_URL` set: step 7 runs from the host 
 | SWEEPING | no Colab OAuth token | FALLBACK if configured, else FAILED with `auth`; lease kept, no intent |
 | SWEEPING | live warm lease and server answers | READY |
 | SWEEPING | no lease, or unusable (deleted) | RACING |
+| SWEEPING | unusable warm runtime, delete not confirmed | RACING; intent kept, the run ends `stop_unconfirmed` |
+| SWEEPING | SIGINT, SIGTERM or deadline while the warm runtime is checked | RELEASING (never RACING or FALLBACK) |
 | RACING | a runtime passes the check | SETUP; losers drained in the background until their operation is done, then deleted |
 | RACING | all refused or window over | FALLBACK if configured, else FAILED |
+| RACING | SIGINT, SIGTERM or deadline, also while the losers are drained | RELEASING, then `aborted` (never FALLBACK) |
 | SETUP | cache broken | SETUP with a forced cold install; the cache entry is dropped |
 | SETUP, INFER | error, deadline, SIGINT, SIGTERM | RELEASING |
 | INFER | results read, cache save due | SAVING |
@@ -87,8 +90,10 @@ every runtime that may exist, and the watchdog inside the VM stops it even if th
 Cancel is SIGINT, SIGTERM or the deadline. The first one is accepted and later ones are ignored until `report.json` is
 written. Unstarted intake is dropped, requests to a local model are abandoned (daemon threads), and contrast measuring stops
 before the next image (at most 1 s is waited for the one in progress); what was measured goes into the report. Deleting a
-rented runtime still comes first. Once the inspection result is on the host, a cancel only skips the cache save and the
-unmeasured images: exit 0, `partial` if images are unmeasured.
+rented runtime still comes first: a cancel that arrives during the release is remembered and ends the run after the
+deletes. An unusable warm runtime whose delete is never confirmed keeps its intent, and the run reports
+`stop_unconfirmed` whether the race is won, refused or replaced by the local model. Once the inspection result is on
+the host, a cancel only skips the cache save and the unmeasured images: exit 0, `partial` if images are unmeasured.
 
 ## Measured on a real runtime
 

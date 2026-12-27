@@ -1,4 +1,5 @@
 import contextlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -261,6 +262,11 @@ class CancelJob(Job):
         self.assertGreater(report["contrast_check"]["errors"], 0)
         self.assertEqual(len(report["images"]), 50)
 
+    def test_a_run_that_is_not_cancelled_waits_for_slower_contrast(self):
+        with self.slow_contrast(0.4):
+            code, report, _ = self.run_job(SlowCloud(), count=6)
+        self.assertEqual((code, report["contrast_check"]["errors"], report["contrast_check"]["images_measured"]), (0, 0, 6))
+
     def test_after_the_result_is_held(self):
         timer = threading.Timer(1, os.kill, (os.getpid(), signal.SIGINT))
         timer.start()
@@ -270,6 +276,157 @@ class CancelJob(Job):
         self.assertLess(took, 3)
         self.assertEqual((code, report["status"], len(report["images"])), (0, "partial", 30))
         self.assertNotIn("error", report)
+
+
+class RacingCloud(SlowCloud):
+    """No winner inside the race window: the G4 operation finishes only during the loser drain."""
+
+    def __init__(self, during_drain, polls=5):
+        super().__init__()
+        self.during_drain, self.polls, self.left = during_drain, 0, polls
+
+    def colab(self, method, path, query, data, url):
+        if path.startswith("operations/"):
+            self.polls += 1
+            if self.polls > 1:
+                self.during_drain(self)
+            return {"done": self.polls >= self.left}
+        return super().colab(method, path, query, data, url)
+
+
+class CancelRelease(Job):
+    def local(self):
+        """LOCAL_VLM_BASE_URL with a stand-in that records every request."""
+        asked = []
+
+        def urlopen(request, timeout):
+            asked.append(request)
+            return answer(EMPTY)
+        os.environ.update(LOCAL_VLM_BASE_URL="http://stand-in/v1", RACE_WINDOW_SECONDS="0")
+        mock.patch.object(remote_infer.urllib.request, "urlopen", urlopen).start()
+        return asked
+
+    def assert_aborted(self, cloud, asked, code, report):
+        self.assertEqual((code, report["error"]["code"], report["runtime_cleanup"]), (1, "aborted", "confirmed_404"))
+        self.assertEqual((asked, cloud.runtimes, self.intents()), ([], {}, []))
+
+    def test_sigint_during_the_loser_drain(self):
+        asked, sent = self.local(), []
+
+        def once(cloud):
+            if not sent:
+                sent.append(os.kill(os.getpid(), signal.SIGINT))
+        cloud = RacingCloud(once)
+        code, report, _ = self.run_job(cloud)
+        self.assert_aborted(cloud, asked, code, report)
+
+    def test_deadline_during_the_loser_drain(self):
+        asked = self.local()
+        cloud = RacingCloud(lambda cloud: time.sleep(0.5))
+        code, report, _ = self.run_job(cloud, timeout=1)
+        self.assert_aborted(cloud, asked, code, report)
+
+    def test_a_second_signal_during_release_does_not_cut_the_delete(self):
+        class Cloud(SlowCloud):
+            def colab(self, method, path, query, data, url):
+                if method == "DELETE":
+                    os.kill(os.getpid(), signal.SIGINT)
+                    time.sleep(0.2)
+                return super().colab(method, path, query, data, url)
+        cloud = Cloud(infer=interrupts)
+        code, report, _ = self.run_job(cloud)
+        self.assert_aborted(cloud, [], code, report)
+
+    def test_a_second_signal_before_the_report_is_written_is_ignored(self):
+        write = runner.write_report
+
+        def signalled_write(out, report):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.2)
+            write(out, report)
+        with mock.patch.object(runner, "intake", lambda *a: os.kill(os.getpid(), signal.SIGINT) or time.sleep(30)), \
+                mock.patch.object(runner, "write_report", signalled_write):
+            code, report, _ = self.run_job(SlowCloud())
+        self.assertEqual((code, report["error"]["code"]), (1, "aborted"))
+
+
+class Warm(Job):
+    def lease(self, cloud):
+        intent = {"id": "w", "sku": "G4", "runtime": "runtimes/warm", "operation": "operations/0", "created_at": time.time()}
+        cloud.runtimes[intent["runtime"]] = {"accelerator": "G4"}
+        runner.save_json(runner.intent_path(self.state, intent), intent)
+        runner.save_json(runner.lease_path(self.state), {
+            "intent": intent, "kernel_id": "k", "created_at": intent["created_at"], "expires": time.time() + 100,
+            "setup": [runner.model_name(), runner.vllm_package()]})
+
+    def cloud(self, alive=None, refuse=False, stuck=False):
+        class Cloud(SlowCloud):
+            def execute(self, code):
+                if code == runner.ALIVE and alive:
+                    alive(self)
+                return super().execute(code)
+
+            def colab(self, method, path, query, data, url):
+                if method == "DELETE" and stuck and path == "runtimes/warm":
+                    return {}
+                if method == "POST" and refuse:
+                    raise urllib.error.HTTPError(url, 429, "quota", {}, None)
+                return super().colab(method, path, query, data, url)
+        cloud = Cloud()
+        self.lease(cloud)
+        return cloud
+
+    def test_healthy_warm_runtime_is_used_and_handed_on(self):
+        fd, _ = runner.take_ticket(self.state)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(runner, "runner_lock", lambda state, blocking=True: contextlib.nullcontext(True)):
+            code, report, _ = self.run_job(self.cloud())
+        self.assertEqual((code, report["cache"], report["runtime_cleanup"]), (0, "warm", "handed_off"))
+        self.assertEqual([p.stem for p in self.intents()], ["w"])
+
+    def test_sigint_while_the_warm_runtime_is_checked(self):
+        cloud = self.cloud(alive=interrupts)
+        with mock.patch.object(runner.Session, "close", autospec=True, side_effect=runner.Session.close) as close:
+            code, report, _ = self.run_job(cloud)
+        self.assertEqual((code, report["error"]["code"], report["runtime_cleanup"]), (1, "aborted", "confirmed_404"))
+        self.assertEqual((cloud.runtimes, self.intents()), ({}, []))
+        close.assert_called_once()
+
+    def test_unconfirmed_delete_of_a_dead_warm_runtime_and_race_refused(self):
+        code, report, _ = self.run_job(self.cloud(alive=fails, refuse=True, stuck=True))
+        self.assertEqual((code, report["error"]["code"], report["runtime_cleanup"]),
+                         (1, "colab_unavailable", "stop_unconfirmed"))
+        self.assertEqual([p.stem for p in self.intents()], ["w"])
+
+    def test_unconfirmed_delete_of_a_dead_warm_runtime_and_race_won(self):
+        code, report, _ = self.run_job(self.cloud(alive=fails, stuck=True))
+        self.assertEqual((code, report["status"], report["runtime_cleanup"]), (0, "complete", "stop_unconfirmed"))
+        self.assertEqual([p.stem for p in self.intents()], ["w"])
+
+
+class Prepared(base.Base):
+    def test_inspect_prepares_images_as_they_are_sent_and_sends_several_at_once(self):
+        screenshots(self.dir / "img", 30, (20, 20))
+        built, live, seen, lock = [], [0], [], threading.Lock()
+        messages = remote_infer.image_messages
+
+        def counted(*args, **kw):
+            built.append(1)
+            return messages(*args, **kw)
+
+        def urlopen(request, timeout):
+            with lock:
+                live[0] += 1
+                seen.append((len(built), live[0]))
+            time.sleep(0.05)
+            with lock:
+                live[0] -= 1
+            return answer(EMPTY)
+        with mock.patch.object(remote_infer, "image_messages", counted), \
+                mock.patch.object(remote_infer.urllib.request, "urlopen", urlopen):
+            remote_infer.inspect(remote_infer.chat_client("http://stand-in/v1", "m"), sorted((self.dir / "img").glob("*.png")))
+        self.assertLessEqual(seen[0][0], remote_infer.WORKERS)
+        self.assertGreater(max(n for _, n in seen), 1)
 
 
 class ModelServer(BaseHTTPRequestHandler):

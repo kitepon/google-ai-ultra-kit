@@ -39,17 +39,35 @@ class Abort(BaseException):
 
 class Cancel:
     """Handler of SIGINT, SIGTERM and SIGALRM for one run. The first one is enough: later ones are ignored.
-    Once the inspection result is held it only stops optional work (the cache save and unmeasured contrast)."""
+    Once the inspection result is held it only stops optional work (the cache save and unmeasured contrast).
+    While a runtime is being released it is only remembered, and ends the run after the deletes."""
 
     def __init__(self):
         self.stop, self.held, self.saving = threading.Event(), False, False
+        self.releasing, self.late = False, None
 
     def __call__(self, signum, frame):
         for s in CANCELS:
             signal.signal(s, signal.SIG_IGN)
         self.stop.set()
-        if self.saving or not self.held:
-            raise KeyboardInterrupt() if signum == signal.SIGINT else Abort()
+        if self.releasing:
+            self.late = signum
+        elif self.saving or not self.held:
+            self.throw(signum)
+
+    @staticmethod
+    def throw(signum):
+        raise KeyboardInterrupt() if signum == signal.SIGINT else Abort()
+
+    @contextlib.contextmanager
+    def release(self):
+        self.releasing = True
+        try:
+            yield
+        finally:  # also when a delete failed: a cancel must not fall through to the local model
+            self.releasing = False
+            if self.late and not self.held:
+                self.throw(self.late)
 
 
 class JobError(Exception):
@@ -792,22 +810,26 @@ def upload_job(session, work, count, groups, parity):
         "    tar.extractall(job, filter='data')\n" % (BASE + "/job", parts), 300)
 
 
-def adopt(colab, state):
-    """(intent, session, cache status) of the warm runtime, or None after releasing an unusable one."""
+def adopt(colab, state, race):
+    """(intent, session) of the warm runtime, or None after releasing an unusable one. The intent goes to
+    race first, so that race.finish() releases and reports it however this ends."""
     lease = live_lease(state)
     if not lease:
         return None
-    lease_path(state).unlink(missing_ok=True)  # from here a killed run leaves an ordinary orphan intent
     intent = lease["intent"]
+    race.mine.append(intent)
+    lease_path(state).unlink(missing_ok=True)  # from here a killed run leaves an ordinary orphan intent
     if lease.get("setup") == [model_name(), vllm_package()]:
         session = None
         try:
             session = Session(colab, intent, lease["kernel_id"])
             session.kernel.run(ALIVE, 60)
             return intent, session
-        except Exception:
+        except BaseException as e:
             if session:
                 session.close()
+            if not isinstance(e, Exception):  # a cancel
+                raise
     release(colab, state, intent)
     return None
 
@@ -820,7 +842,7 @@ def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report
     race, intent, session, result = Race(colab, state), None, None, None
     cache, reusable = None, True
     try:
-        warm = adopt(colab, state)
+        warm = adopt(colab, state, race)
         if warm:
             intent, session = warm
             report["cache"] = "warm"
@@ -844,7 +866,7 @@ def run_on_colab(work, count, groups, parity, state, own_ticket, timeout, report
             reusable = save_cache(cache, cancel, report)
         return result
     finally:
-        with ignore_signals():
+        with cancel.release():
             cleanup(colab, state, race, intent, session, result is not None and reusable, own_ticket, report)
 
 
@@ -876,16 +898,6 @@ def cleanup(colab, state, race, intent, session, succeeded, own_ticket, report):
         report["runtime_cleanup"] = "handed_off"
     elif used or any(i.get("operation") for i in race.mine):  # something was allocated
         report["runtime_cleanup"] = "confirmed_404"
-
-
-@contextlib.contextmanager
-def ignore_signals():
-    old = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
-    try:
-        yield
-    finally:
-        for s, handler in old.items():
-            signal.signal(s, handler)
 
 
 # ---- commands ----
