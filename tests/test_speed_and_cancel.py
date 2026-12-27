@@ -229,7 +229,8 @@ class Save(Job):
 
     @unittest.skipUnless(base.HAS_ZSTD, "needs the zstandard module or the zstd binary")
     def test_archive_holds_no_job_and_no_auth(self):
-        vm, lib = self.dir / "ukit", self.dir / "lib"
+        base_dir = self.dir.resolve()  # the cache stores real paths; macOS temp folders are behind a symlink
+        vm, lib = base_dir / "ukit", base_dir / "lib"
         for folder in (vm / "job", vm / "auth", Path(str(vm) + "-compile"), lib):
             folder.mkdir(parents=True)
         paths = {"purelib": str(lib), "platlib": str(lib), "scripts": str(lib)}
