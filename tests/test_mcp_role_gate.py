@@ -61,6 +61,10 @@ class Filter(unittest.TestCase):
         self.assertEqual([r["tools"] for r in self.shown([], [self.answer(1, odd), self.answer(2, "read")])],
                          [[{"name": "read"}], []])
 
+    def test_tools_that_are_not_a_list_become_empty_and_later_answers_arrive(self):
+        answers = [self.answer(1, 5), self.answer(2, None), self.answer(3, [{"name": "read"}])]
+        self.assertEqual([r["tools"] for r in self.shown([], answers)], [[], [], [{"name": "read"}]])
+
 
 class Gate(unittest.TestCase):
     def test_readonly(self):

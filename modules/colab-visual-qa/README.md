@@ -45,8 +45,10 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
 - Exit codes: `run` and `sweep` exit `0` on success, `1` on failure, `2` on wrong arguments. A failure to get an access token is
   `error.code: "auth"` (the message says whether to sign in again or retry later). It can also happen during a run: `runtime_cleanup` tells whether
   a GPU may still be running (`stop_unconfirmed`: run `sweep`).
-- Only regular PNG, JPEG and WebP files of at most 178,956,970 pixels each are inspected (about 178 megapixels; split a
-  longer capture). Anything else is listed in `rejected_inputs` with its reason and does not count toward the 200 images.
+- Only regular files named `.png`, `.jpg`, `.jpeg` or `.webp` that hold a PNG, JPEG or WebP image of at most 178,956,970
+  pixels are inspected (about 178 megapixels; split a longer capture). A file with one of these names that cannot be used,
+  a symlink, and a file whose path looks like a secret are listed in `rejected_inputs` with the reason. Files with other
+  extensions (`.heic`, `.gif`, `.bmp`, ...) are skipped and not listed.
   Large images are decoded a few at a time so that intake holds at most that many pixels at once.
 - What the model answers is checked on your computer: an image whose answer is out of shape or over the length limits has
   `status: "error"` and none of that text is copied.

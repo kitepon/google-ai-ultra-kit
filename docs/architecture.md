@@ -27,7 +27,7 @@ flowchart LR
 
 | Step | From -> to | Payload | On failure |
 |---|---|---|---|
-| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed; only regular PNG, JPEG and WebP files of at most 178,956,970 pixels (read from the header), and the images being decoded together hold at most that many | symlinks, secret-like names, unreadable, non-regular and too large files listed in `rejected_inputs`; the early errors carry no contrast results |
+| 1 | folder -> runner | PNG/JPEG/WebP; first only headers are read (more than 200 readable ones: `too_many_images`; without `LOCAL_VLM_BASE_URL` the settings and token file are checked), then up to 8 threads re-encode to metadata-free `NNNN.png`, numbered in walk order; links are never followed; only regular PNG, JPEG and WebP files of at most 178,956,970 pixels (read from the header), and the images being decoded together hold at most that many | symlinks, secret-like names, unreadable, non-regular and too large files listed in `rejected_inputs`; files with other extensions are skipped, not listed; the early errors carry no contrast results |
 | 2 | runner -> CPU | contrast measurement, in parallel | per-image error |
 | 3 | runner -> `STATE_DIR` | queue ticket, `runner.lock`, sweep of old intents | - |
 | 4 | runner -> Colab API | OAuth token first, then intent `fsync` and one `POST /v1beta/runtimes` per GPU type (`x-goog-user-project` to this host only) | no token: `auth` error or local fallback, no intent; refused: intent removed; unknown outcome: intent kept |
