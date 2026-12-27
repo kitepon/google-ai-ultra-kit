@@ -1,5 +1,5 @@
 """Input the kit does not trust: the browser on the loopback port, the screenshot folder, the VM and error texts."""
-import contextlib, errno, http.client, io, json, os, queue, signal, socket, struct, subprocess, sys, threading, time
+import contextlib, errno, http.client, io, json, os, queue, shutil, signal, socket, struct, subprocess, sys, threading, time
 import tempfile, unittest, urllib.error, urllib.parse, urllib.request, zlib
 from unittest import mock
 import helpers
@@ -146,6 +146,39 @@ class Intake(base.Base):
         self.assertEqual(self.intake(), (["a.png", "b.png"], {}))
         self.assertEqual(most, [1])
 
+    def test_waiting_images_are_dropped_on_a_cancel(self):
+        for name in ("c.png", "d.png"):
+            Image.new("RGB", (50, 50), "white").save(self.source / name)
+        opened = []
+
+        def interrupt():
+            opened.append(1)
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.5)
+        self.two_images_over_budget(interrupt)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.command_run(self.source, self.dir / "out", 60), 1)
+        self.assertEqual(len(opened), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the peak memory from /proc")
+    def test_peak_memory_does_not_grow_with_the_number_of_large_images(self):
+        Image.new("RGB", (4000, 3000), "white").save(self.source / "000.png")  # 46 MiB decoded
+        code = ("import sys, pathlib, colab_runner as r\n"
+                "r.PIXEL_LIMIT = 13_000_000\n"
+                "r.intake(sys.argv[1], pathlib.Path(sys.argv[2]))\n"
+                "print(next(l for l in open('/proc/self/status') if l.startswith('VmHWM')).split()[1])")
+
+        def peak(count):
+            for i in range(1, count):
+                shutil.copy(self.source / "000.png", self.source / ("%03d.png" % i))
+            done = subprocess.run([sys.executable, "-c", code, str(self.source), str(self.dir / ("work%d" % count))],
+                                  cwd=helpers.ROOT / "modules" / "colab-visual-qa", capture_output=True, text=True,
+                                  check=True, timeout=120)
+            return int(done.stdout) // 1024
+        few, many = peak(2), peak(12)
+        self.assertLess(many - few, 100, (few, many))
+
     def test_a_cancel_while_an_image_waits_ends_the_run(self):
         def interrupt():
             time.sleep(0.2)  # the other worker is waiting for its share by now
@@ -225,6 +258,18 @@ class Results(base.Base):
     def test_the_vm_cannot_say_more_than_the_cache_needs(self):
         self.assertEqual(drive_cache.said({"reason": "r" * 1000}), "r" * 200)
         self.assertEqual(drive_cache.said({"reason": {"a": 1}}), "failed")
+
+
+class ResultsFile(speed.Job):
+    def test_a_result_that_is_not_an_object_fails_every_image_but_not_the_run(self):
+        class Cloud(speed.SlowCloud):
+            def execute(self, code):
+                out = super().execute(code)
+                if "remote_infer.py', " in code:
+                    self.files["content/ukit/job/results.json"] = "[1]"
+                return out
+        code, report, _ = self.run_job(Cloud())
+        self.assertEqual((code, report["status"], [i["status"] for i in report["images"]]), (0, "partial", ["error"]))
 
 
 class CacheAnswer(speed.Job):

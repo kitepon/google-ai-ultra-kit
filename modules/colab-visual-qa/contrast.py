@@ -9,6 +9,7 @@ METHOD = "wcag-pixel-1"
 NEED, WINDOW_NEED, BLANK = 4.5, 3.0, 1.05
 MIN_ASPECT, SAME_COLOUR = 1.2, 16
 CELL, EDGE, MIN_HEIGHT, MAX_HEIGHT, GAP_CELLS = 4, 6, 8, 120, 2
+CHUNK = 4_000_000  # pixels per step, so a long capture does not need gigabytes of temporary arrays
 _LUT = np.array([c / 255 / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in range(256)])
 
 
@@ -16,21 +17,29 @@ def luminance(rgb):
     return _LUT[rgb] @ np.array([0.2126, 0.7152, 0.0722])
 
 
+def chunks(array):
+    """(first row, view of the rows) of about CHUNK pixels at a time."""
+    step = max(1, CHUNK // array.shape[1])
+    return ((y, array[y:y + step]) for y in range(0, len(array), step))
+
+
 # shortcut: edge grouping can miss text over busy photos; swap text_boxes() for an OCR detector if used without a VLM.
 def text_boxes(rgb):
     """[(x0, y0, x1, y1)] of regions that look like a line of text: dense short edges, wider than tall."""
-    grey = rgb.astype(np.int16) @ np.array([3, 6, 1]) // 10
-    edge = np.zeros(grey.shape, bool)
-    edge[:, 1:] |= np.abs(np.diff(grey, axis=1)) > EDGE
-    edge[1:, :] |= np.abs(np.diff(grey, axis=0)) > EDGE
+    edge = np.zeros(rgb.shape[:2], bool)
+    for y, part in chunks(edge):
+        top = max(0, y - 1)  # one row above, for the vertical difference
+        grey = rgb[top:y + len(part)].astype(np.int16) @ np.array([3, 6, 1], np.int16) // 10
+        part[:, 1:] |= np.abs(np.diff(grey[y - top:], axis=1)) > EDGE
+        edge[top + 1:y + len(part)] |= np.abs(np.diff(grey, axis=0)) > EDGE
     # long straight rules (card borders, dividers) are not text and would glue lines together
     for axis_mask in (edge, edge.T):
         run = max(3 * MAX_HEIGHT, 1)
         if axis_mask.shape[1] > run:
-            total = np.cumsum(np.pad(axis_mask, ((0, 0), (1, 0))), axis=1)
-            long_rows = (total[:, run:] - total[:, :-run]).max(axis=1) >= run * 0.98
-            axis_mask[long_rows] = False
-    h, w = grey.shape
+            for _, part in chunks(axis_mask):
+                total = np.cumsum(np.pad(part, ((0, 0), (1, 0))), axis=1, dtype=np.int32)
+                part[(total[:, run:] - total[:, :-run]).max(axis=1) >= run * 0.98] = False
+    h, w = edge.shape
     ch, cw = (h + CELL - 1) // CELL, (w + CELL - 1) // CELL
     padded = np.zeros((ch * CELL, cw * CELL), bool)
     padded[:h, :w] = edge

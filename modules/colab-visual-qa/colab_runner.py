@@ -619,6 +619,7 @@ def intake(input_dir, work):
     The cheap checks (image count, settings) come before any pixel is decoded."""
     from PIL import Image  # a missing Pillow is reported, not taken for unreadable images
     warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)  # the limit is PIXEL_LIMIT
+    Image.core.set_block_size(64 << 20)  # glibc returns freed blocks above 32 MiB at once, not per thread later
     root, entries, readable = Path(input_dir), [], 0  # entries: (name, path to decode, why rejected), walk order
     (work / "img").mkdir(parents=True)
     (work / "staging").mkdir(mode=0o700)
