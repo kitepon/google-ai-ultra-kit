@@ -43,7 +43,13 @@ def access_token(token_path, send=None):
 
 
 class CacheError(Exception):
-    """A reason this module wrote itself, safe to show."""
+    """A reason this module or its VM side wrote, safe to show."""
+
+
+def said(answer):
+    """The reason in an answer of the VM, which is not trusted."""
+    reason = answer.get("reason", "failed")
+    return reason[:200] if isinstance(reason, str) else "failed"
 
 
 def why(error):
@@ -154,7 +160,7 @@ class Cache:
                 if pulled.get("ok"):
                     self.status = "hit"
                 else:
-                    self.fall_back("restore: %s" % pulled.get("reason", "failed"))
+                    self.fall_back("restore: %s" % said(pulled))
         except Exception as e:
             self.fall_back("restore: %s" % why(e))
         finally:
@@ -178,7 +184,7 @@ class Cache:
             self.run("pack")
             packed = self.get("cache-pack.json")
             if "sha256" not in packed:
-                raise CacheError(packed.get("reason", "pack failed"))
+                raise CacheError(said(packed))
             drive = self.drive()
             prefix = PREFIX + self.slot + "-"
             file_id, url = drive.upload_session(prefix + packed["sha256"][:12] + ".tar.zst")
@@ -187,14 +193,14 @@ class Cache:
             self.run("put")
             uploaded = self.get("cache-put.json")
             if not uploaded.get("ok"):
-                raise CacheError(uploaded.get("reason", "upload failed"))
+                raise CacheError(said(uploaded))
             drive = self.drive()  # the upload may outlast the first token
             stored = drive.info(file_id)
             if stored.get("sha256Checksum") != packed["sha256"] or int(stored.get("size", -1)) != packed["size"]:
                 drive.delete(file_id)
                 raise CacheError("upload does not match")
             manifest = self.manifest()
-            manifest[self.slot] = {"id": file_id, "key": self.key, **packed}
+            manifest[self.slot] = {"id": file_id, "key": self.key, "sha256": packed["sha256"], "size": packed["size"]}
             self.save(manifest)
             if self.status == "miss":
                 self.status = "stored"

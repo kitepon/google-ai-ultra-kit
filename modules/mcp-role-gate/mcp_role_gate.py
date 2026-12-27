@@ -23,8 +23,7 @@ class Gate:
     def __init__(self, role, allow, to_child, to_client):
         self.readonly, self.allow = role != "curator", allow
         self.to_child, self.to_client = to_child, to_client
-        self.pending = {}
-        self.pending_lock, self.stdout_lock = threading.Lock(), threading.Lock()
+        self.stdout_lock = threading.Lock()
 
     def reply(self, message):
         data = json.dumps(message).encode() + b"\n" if not isinstance(message, bytes) else message
@@ -45,9 +44,6 @@ class Gate:
                     self.reply({"jsonrpc": "2.0", "id": item["id"],
                                 "error": {"code": -32601, "message": "tool not allowed in readonly role"}})
                 return False
-        if item.get("method") == "tools/list" and "id" in item:
-            with self.pending_lock:
-                self.pending[json.dumps(item["id"])] = True
         return True
 
     def from_client(self, line):
@@ -71,15 +67,12 @@ class Gate:
         self.to_child.flush()
 
     def filtered(self, item):
-        if not (isinstance(item, dict) and "method" not in item and "id" in item):
-            return item
-        with self.pending_lock:
-            listed = self.pending.pop(json.dumps(item["id"]), None)
-        result = item.get("result")
-        if listed and isinstance(result, dict):
-            tools = result.get("tools")
-            result["tools"] = [t for t in tools if isinstance(t, dict) and t.get("name") in self.allow] \
-                if isinstance(tools, list) else []
+        # by content, not by id: ids can repeat, and a server may answer 1.0 as 1
+        result = item.get("result") if isinstance(item, dict) else None
+        if isinstance(result, dict) and "tools" in result:
+            tools = result["tools"]
+            result["tools"] = [t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)
+                               and t["name"] in self.allow] if isinstance(tools, list) else []
         return item
 
     def from_child(self, line):

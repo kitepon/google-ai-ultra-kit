@@ -6,11 +6,11 @@ and optionally differences between platforms.
 ## Setup
 
 1. In your Google Cloud project, enable the Colab API (`colaboratory.googleapis.com`) and create an OAuth client of type
-   **Desktop app**.
+   **Desktop app**. Keep its JSON outside this repository, for example as `~/.config/ultra-kit/client.json`.
 2. On your own computer:
    ```sh
-   python3 consent.py --scope colab --client-secret client.json --out ~/.config/ultra-kit/colab-token.json
-   python3 consent.py --scope drive --client-secret client.json --out ~/.config/ultra-kit/drive-token.json   # optional cache
+   python3 consent.py --scope colab --client-secret ~/.config/ultra-kit/client.json --out ~/.config/ultra-kit/colab-token.json
+   python3 consent.py --scope drive --client-secret ~/.config/ultra-kit/client.json --out ~/.config/ultra-kit/drive-token.json   # optional cache
    ```
 3. `export COLAB_TOKEN_PATH=... GOOGLE_CLOUD_QUOTA_PROJECT=your-project` and optionally `DRIVE_TOKEN_PATH`.
 4. `pip install -r ../../requirements.txt`
@@ -45,6 +45,11 @@ python3 colab_runner.py sweep     # after a crash or a "stop_unconfirmed" result
 - Exit codes: `run` and `sweep` exit `0` on success, `1` on failure, `2` on wrong arguments. A failure to get an access token is
   `error.code: "auth"` (the message says whether to sign in again or retry later). It can also happen during a run: `runtime_cleanup` tells whether
   a GPU may still be running (`stop_unconfirmed`: run `sweep`).
+- Only regular PNG, JPEG and WebP files of at most 178,956,970 pixels each are inspected (about 178 megapixels; split a
+  longer capture). Anything else is listed in `rejected_inputs` with its reason and does not count toward the 200 images.
+  Large images are decoded a few at a time so that intake holds at most that many pixels at once.
+- What the model answers is checked on your computer: an image whose answer is out of shape or over the length limits has
+  `status: "error"` and none of that text is copied.
 - Symlinks and files whose path looks like a secret (`*token*`, `*.key`, ...) are not uploaded. Screenshots can contain
   personal data; check what you capture.
 

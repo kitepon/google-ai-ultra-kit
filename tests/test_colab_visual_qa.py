@@ -552,7 +552,7 @@ class FakeCloud:
         elif "'serve'" in code:
             self.valid = None
         elif "remote_infer.py" in code:
-            self.files["content/ukit/job/results.json"] = json.dumps({"images": {"0000.png": {"findings": []}}})
+            self.files["content/ukit/job/results.json"] = json.dumps({"images": {"0000.png": {"findings": [], "pass2": "none"}}})
             self.valid = None
         return ""
 

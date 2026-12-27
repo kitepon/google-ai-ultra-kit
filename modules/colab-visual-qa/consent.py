@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """One-time Desktop OAuth sign-in (PKCE S256, loopback redirect) for ONE scope. Run it on your own computer.
 
-  consent.py --scope colab --client-secret client.json --out ~/.config/ultra-kit/colab-token.json
-  consent.py --scope drive --client-secret client.json --out ~/.config/ultra-kit/drive-token.json
+  consent.py --scope colab --client-secret ~/.config/ultra-kit/client.json --out ~/.config/ultra-kit/colab-token.json
+  consent.py --scope drive --client-secret ~/.config/ultra-kit/client.json --out ~/.config/ultra-kit/drive-token.json
 """
 import argparse, base64, hashlib, http.server, json, os, secrets, sys, time, urllib.parse, urllib.request
 from pathlib import Path
@@ -80,17 +80,28 @@ def wait_for_redirect(state, verifier, client, scope, timeout):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
-            if parsed.path == "/":
-                got["query"] = parsed.query
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"Done. You can close this tab and return to the terminal.\n")
+            values = urllib.parse.parse_qs(parsed.query)
+            # only the redirect of this sign-in ends the wait: any local process can reach this port
+            ours = parsed.path == "/" and ("code" in values or "error" in values) and secrets.compare_digest(
+                values.get("state", [""])[0].encode(), state.encode())
+            status, page = 404, "This is not the answer the terminal waits for. Finish the sign-in in the Google tab."
+            if ours:
+                status, page = 200, "The sign-in was not completed. Return to the terminal." if "error" in values \
+                    else "Done. You can close this tab and return to the terminal."
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(page.encode() + b"\n")
+            finally:  # after the page: the program may exit as soon as it has the answer
+                if ours:
+                    got["query"] = parsed.query
 
         def log_message(self, *args):
             pass  # the request line carries the authorization code
 
-    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+    # a thread per connection, so that a silent one holds up neither the redirect nor the timeout
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         redirect = "http://127.0.0.1:%d/" % server.server_port
         print("Open this URL and sign in:\n\n" + authorization_url(client, scope, redirect, state, verifier) + "\n")
         deadline = time.monotonic() + timeout
